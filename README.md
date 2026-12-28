@@ -14,7 +14,7 @@
 
 ## 下载使用
 
-前往 [Releases](https://github.com/GEEK-YI/wallpaper-calendar/releases/latest) 下载最新的 Windows 压缩包，解压后双击 `WallpaperCalendar.exe` 即可。Release 同时提供单独的 `WallpaperCalendar.exe`，方便手动替换升级。
+前往 [Releases](https://github.com/YIRANQIANYUN/wallpaper-calendar/releases/latest) 下载最新的 Windows 压缩包，解压后双击 `WallpaperCalendar.exe` 即可。Release 同时提供单独的 `WallpaperCalendar.exe`，方便手动替换升级。
 
 - 真正单文件桌面程序，不需要浏览器或额外运行库；首次启动解压约 1–3 秒。
 - 需要本机安装 Steam 版 **Wallpaper Engine**（AppID `431960`）才能读取工坊壁纸、切换动态壁纸和贴合窗口；没有 Wallpaper Engine 时程序仍可正常启动、浏览界面和使用本地上传壁纸等基础功能。
@@ -167,7 +167,7 @@ packs/
 
 ## 反馈与建议
 
-遇到 Bug 或有功能建议，欢迎提交 [Issue](https://github.com/GEEK-YI/wallpaper-calendar/issues)。反馈时尽量附上：
+遇到 Bug 或有功能建议，欢迎提交 [Issue](https://github.com/YIRANQIANYUN/wallpaper-calendar/issues)。反馈时尽量附上：
 
 - Windows 版本与 Wallpaper Engine 版本；
 - 复现步骤、预期结果和实际结果；
