@@ -1,0 +1,16 @@
+{
+  "name": "festival",
+  "title": "节日系列",
+  "description": "烟火、彩带与钟声，适合元旦、情人节、国庆等公历节日。",
+  "tags": [
+    "festival"
+  ],
+  "color": "#C9963E",
+  "cover": "01-festival.jpg",
+  "wallpapers": [
+    "01-festival.jpg",
+    "02-festival.jpg",
+    "03-festival.jpg",
+    "04-festival.jpg"
+  ]
+}

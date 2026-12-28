@@ -1,0 +1,17 @@
+{
+  "name": "autumn",
+  "title": "秋日系列",
+  "description": "银杏、枫叶与暮色，九月到十一月使用。",
+  "tags": [
+    "autumn",
+    "season"
+  ],
+  "color": "#C07A3E",
+  "cover": "01-autumn.jpg",
+  "wallpapers": [
+    "01-autumn.jpg",
+    "02-autumn.jpg",
+    "03-autumn.jpg",
+    "04-autumn.jpg"
+  ]
+}

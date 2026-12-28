@@ -1,0 +1,17 @@
+{
+  "name": "christmas",
+  "title": "圣诞系列",
+  "description": "红绿暖光、雪夜与礼物，留给十二月二十五日。",
+  "tags": [
+    "christmas",
+    "winter",
+    "festival"
+  ],
+  "color": "#B5523B",
+  "cover": "01-christmas.jpg",
+  "wallpapers": [
+    "01-christmas.jpg",
+    "02-christmas.jpg",
+    "03-christmas.jpg"
+  ]
+}

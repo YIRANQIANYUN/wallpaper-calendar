@@ -1,0 +1,17 @@
+{
+  "name": "summer",
+  "title": "夏日系列",
+  "description": "海风、汽水与午后的蝉鸣，六月到八月使用。",
+  "tags": [
+    "summer",
+    "season"
+  ],
+  "color": "#4E94A8",
+  "cover": "01-summer.jpg",
+  "wallpapers": [
+    "01-summer.jpg",
+    "02-summer.jpg",
+    "03-summer.jpg",
+    "04-summer.jpg"
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "name": "festival-cn",
+  "title": "国风节庆",
+  "description": "灯笼、明月、龙舟水与春联，给春节、元宵、端午、七夕、中秋。",
+  "tags": [
+    "festival",
+    "chinese-style"
+  ],
+  "color": "#A84A3C",
+  "cover": "01-festival-cn.jpg",
+  "wallpapers": [
+    "01-festival-cn.jpg",
+    "02-festival-cn.jpg",
+    "03-festival-cn.jpg",
+    "04-festival-cn.jpg"
+  ]
+}

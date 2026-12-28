@@ -1,0 +1,37 @@
+{
+  "name": "solar-terms",
+  "title": "二十四节气",
+  "description": "一年二十四张节气壁纸，跟着节气换桌面。",
+  "tags": [
+    "solar-terms",
+    "chinese-style"
+  ],
+  "color": "#4C8279",
+  "cover": "01-solar-terms.jpg",
+  "wallpapers": [
+    "01-solar-terms.jpg",
+    "02-solar-terms.jpg",
+    "03-solar-terms.jpg",
+    "04-solar-terms.jpg",
+    "05-solar-terms.jpg",
+    "06-solar-terms.jpg",
+    "07-solar-terms.jpg",
+    "08-solar-terms.jpg",
+    "09-solar-terms.jpg",
+    "10-solar-terms.jpg",
+    "11-solar-terms.jpg",
+    "12-solar-terms.jpg",
+    "13-solar-terms.jpg",
+    "14-solar-terms.jpg",
+    "15-solar-terms.jpg",
+    "16-solar-terms.jpg",
+    "17-solar-terms.jpg",
+    "18-solar-terms.jpg",
+    "19-solar-terms.jpg",
+    "20-solar-terms.jpg",
+    "21-solar-terms.jpg",
+    "22-solar-terms.jpg",
+    "23-solar-terms.jpg",
+    "24-solar-terms.jpg"
+  ]
+}

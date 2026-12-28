@@ -1,0 +1,21 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+*.spec.bak
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# 本地密钥与签名文件
+*.pfx
+*.p12
+*.key
+*.pem
+.env
+.env.*
+secrets/

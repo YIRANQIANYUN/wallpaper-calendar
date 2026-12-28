@@ -1,0 +1,16 @@
+{
+  "name": "anniversary",
+  "title": "纪念日",
+  "description": "生日、恋爱纪念日、家人农历生日——只在那一天出现的壁纸。",
+  "tags": [
+    "anniversary",
+    "personal"
+  ],
+  "color": "#A85A63",
+  "cover": "01-anniversary.jpg",
+  "wallpapers": [
+    "01-anniversary.jpg",
+    "02-anniversary.jpg",
+    "03-anniversary.jpg"
+  ]
+}

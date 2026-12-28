@@ -1,0 +1,147 @@
+{
+  "version": 1,
+  "title": "我的壁纸日历",
+  "notify": true,
+  "fallback": {
+    "pack": "default"
+  },
+  "yearly_plan": {
+    "enabled": true,
+    "changes_per_year": 24,
+    "pack": "default"
+  },
+  "rules": [
+    {
+      "name": "春季",
+      "range": "03-01..05-31",
+      "pack": "spring",
+      "priority": 10
+    },
+    {
+      "name": "夏季",
+      "range": "06-01..08-31",
+      "pack": "summer",
+      "priority": 10
+    },
+    {
+      "name": "秋季",
+      "range": "09-01..11-30",
+      "pack": "autumn",
+      "priority": 10
+    },
+    {
+      "name": "冬季",
+      "range": "12-01..02-28",
+      "pack": "winter",
+      "priority": 10
+    },
+    {
+      "name": "圣诞季",
+      "range": "12-20..12-26",
+      "pack": "christmas",
+      "priority": 20,
+      "message": "圣诞季到了，桌面先替你换上节日气氛。"
+    },
+    {
+      "name": "圣诞节",
+      "date": "12-25",
+      "pack": "christmas",
+      "priority": 100,
+      "message": "圣诞快乐，今晚桌面下雪了。"
+    },
+    {
+      "name": "元旦",
+      "date": "01-01",
+      "pack": "festival",
+      "priority": 90,
+      "message": "新年快乐，新一年的壁纸日历开始了。"
+    },
+    {
+      "name": "情人节",
+      "date": "02-14",
+      "pack": "festival",
+      "priority": 90,
+      "message": "情人节快乐。"
+    },
+    {
+      "name": "国庆节",
+      "date": "10-01",
+      "pack": "festival",
+      "priority": 85,
+      "message": "国庆快乐。"
+    },
+    {
+      "name": "春节",
+      "lunar": "01-01",
+      "pack": "festival-cn",
+      "priority": 95,
+      "message": "新春快乐，万事顺意。"
+    },
+    {
+      "name": "元宵节",
+      "lunar": "01-15",
+      "pack": "festival-cn",
+      "priority": 90,
+      "message": "元宵节快乐，记得吃汤圆。"
+    },
+    {
+      "name": "端午节",
+      "lunar": "05-05",
+      "pack": "festival-cn",
+      "priority": 90,
+      "message": "端午安康。"
+    },
+    {
+      "name": "七夕节",
+      "lunar": "07-07",
+      "pack": "festival-cn",
+      "priority": 90,
+      "message": "七夕快乐。"
+    },
+    {
+      "name": "中秋节",
+      "lunar": "08-15",
+      "pack": "festival-cn",
+      "priority": 90,
+      "message": "中秋快乐，月圆人团圆。"
+    },
+    {
+      "name": "节气",
+      "solar_term": "*",
+      "pack": "solar-terms",
+      "priority": 30,
+      "message": "今日{term}，换一张节气壁纸。"
+    },
+    {
+      "name": "生日",
+      "anniversary": {
+        "month": 9,
+        "day": 16,
+        "since": 2006
+      },
+      "pack": "anniversary",
+      "priority": 100,
+      "message": "生日快乐！今天是你 {years} 岁生日。"
+    },
+    {
+      "name": "在一起纪念日",
+      "anniversary": {
+        "month": 10,
+        "day": 3,
+        "since": 2024
+      },
+      "pack": "anniversary",
+      "priority": 100,
+      "message": "在一起第 {years} 周年，今天换一张只属于我们的壁纸。"
+    },
+    {
+      "name": "奶奶生日",
+      "anniversary": {
+        "lunar": "02-12"
+      },
+      "pack": "anniversary",
+      "priority": 100,
+      "message": "今天是奶奶的农历生日，记得打个电话。"
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "name": "winter",
+  "title": "冬日系列",
+  "description": "初雪、冷杉与霜窗，十二月到二月使用。",
+  "tags": [
+    "winter",
+    "season"
+  ],
+  "color": "#6C8AA6",
+  "cover": "01-winter.jpg",
+  "wallpapers": [
+    "01-winter.jpg",
+    "02-winter.jpg",
+    "03-winter.jpg",
+    "04-winter.jpg"
+  ]
+}

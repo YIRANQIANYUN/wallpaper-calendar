@@ -1,0 +1,17 @@
+{
+  "name": "spring",
+  "title": "春日系列",
+  "description": "新绿、花信与春雨，三月到五月使用。",
+  "tags": [
+    "spring",
+    "season"
+  ],
+  "color": "#6F9E6B",
+  "cover": "01-spring.jpg",
+  "wallpapers": [
+    "01-spring.jpg",
+    "02-spring.jpg",
+    "03-spring.jpg",
+    "04-spring.jpg"
+  ]
+}

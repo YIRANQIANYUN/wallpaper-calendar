@@ -1,0 +1,16 @@
+{
+  "name": "default",
+  "title": "日常留白",
+  "description": "没有特殊日子时的日常留白系列。",
+  "tags": [
+    "default",
+    "minimal"
+  ],
+  "color": "#8A8578",
+  "cover": "01-default.jpg",
+  "wallpapers": [
+    "01-default.jpg",
+    "02-default.jpg",
+    "03-default.jpg"
+  ]
+}
