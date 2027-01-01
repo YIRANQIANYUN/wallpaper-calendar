@@ -8,7 +8,7 @@
 ![Platform](https://img.shields.io/badge/Platform-Windows-0078D6)
 ![License](https://img.shields.io/badge/License-Apache_2.0-blue)
 
-一个常驻 Windows 桌面的壁纸日历小工具：按公历 / 农历节日、二十四节气、季节、生日和纪念日自动切换桌面壁纸，支持联动 Steam 版 **Wallpaper Engine**，带壁纸库、日历排期、年度日历和 Apple 式液态玻璃界面。
+一个常驻 Windows 桌面的壁纸日历小工具：按公历 / 农历节日、二十四节气、季节、生日和纪念日自动切换桌面壁纸，支持联动 Steam 版 **Wallpaper Engine**，带壁纸库、日历排期、年度日历和简洁的平面圆角界面。
 
 当前源码版本：**v0.10.1**（原生 Windows 桌面程序，PySide6/Qt 绘制）。Releases 里最新的 Windows 安装包为 **v0.10.1**，更新内容见 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -17,6 +17,12 @@
 > 这个项目是我业余时间一点点做出来的，也会一直更新下去。大家用的时候遇到 Bug、哪里不顺手，或者有想要的功能，都可以直接提 Issue，或者在 Release 页面留言。每一条我都会看，作者每天都会来看。哪怕只是留一句「跑起来了」或者「这里有点怪」，对我来说都很有帮助。
 
 ![壁纸日历 · 壁纸库主界面](docs/screenshots/library.png)
+
+## 视频演示
+
+[![点击观看「壁纸日历」功能演示](docs/videos/demo-cover.png)](https://github.com/YIRANQIANYUN/wallpaper-calendar/blob/main/docs/videos/WallpaperCalendar-v0.10-demo.mp4)
+
+30 秒看完：放大 / 缩小过渡、自定义日子、多屏跟随修复、应用内检查更新，全程真实程序界面录制。
 
 ## 下载使用
 
@@ -47,7 +53,7 @@
 - **真实冬日工坊推荐**：随包附带经 Steam 官方接口核实的冬日工坊作品；已安装直接应用，未安装引导前往 Steam 订阅。
 - **伴随面板**：检测到 Wallpaper Engine 主窗口时自动缩小贴合；支持拖拽脱离、拖回吸附、游戏模式降低占用。
 - **日历与年度日历**：未来一年逐条列出“什么日子换什么壁纸”，并可查看 12 个月总览、点击任意日期换壁纸。
-- **液态玻璃视觉**：中性石墨 / 雾白两套主题，可调透明度、光晕、毛玻璃柔化与液态折射强度，偏好自动保存。
+- **界面质感**：中性石墨 / 雾白两套主题，支持简洁平面与液态玻璃两种质感，可调透明度、光晕、毛玻璃柔化与折射强度，偏好自动保存。
 - **低占用**：事件驱动调度，算好下一次换壁纸时间再休眠；关闭窗口即退出，不残留后台进程。
 
 ## v0.10 更新亮点
@@ -167,6 +173,7 @@ packs/
 ├── packs/                   # 示例壁纸包
 ├── assets/app.ico           # 应用图标
 ├── docs/screenshots/        # README 界面截图
+├── docs/videos/             # 功能演示视频与封面
 ├── rules.json               # 默认规则
 ├── run_native.py            # 原生桌面程序入口
 ├── WallpaperCalendar.spec   # PyInstaller 打包配置
