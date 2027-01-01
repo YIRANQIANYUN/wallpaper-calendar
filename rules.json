@@ -68,9 +68,14 @@
     },
     {
       "name": "春节",
-      "lunar": "01-01",
+      "lunar_window": {
+        "anchor": "spring_festival",
+        "from": -2,
+        "to": 1
+      },
       "pack": "festival-cn",
-      "priority": 95,
+      "priority": 96,
+      "rotate": true,
       "message": "新春快乐，万事顺意。"
     },
     {

@@ -10,13 +10,13 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
-from .calendar_cn import LunarInfo, get_lunar_info
+from .calendar_cn import LunarInfo, get_lunar_info, spring_festival_offset
 from .packs import Pack, pick_wallpaper
 
 WEEKDAY_CN = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
 _MD_RE = re.compile(r"^(\d{1,2})-(\d{1,2})$")
 _RANGE_RE = re.compile(r"^(\d{1,2})-(\d{1,2})\.\.(\d{1,2})-(\d{1,2})$")
-_RULE_KINDS = ("date", "range", "solar_term", "lunar", "anniversary")
+_RULE_KINDS = ("date", "range", "solar_term", "lunar", "lunar_window", "anniversary")
 
 
 class ConfigError(ValueError):
@@ -26,7 +26,7 @@ class ConfigError(ValueError):
 @dataclass
 class Rule:
     name: str
-    kind: str                       # date | range | solar_term | lunar | anniversary
+    kind: str                       # date | range | solar_term | lunar | lunar_window | anniversary
     value: Any
     pack: str | None = None
     wallpaper: str | None = None    # 可选：指定 pack 目录下的某一张图
@@ -104,6 +104,21 @@ def parse_rule(raw: dict[str, Any], order: int) -> Rule:
 
     if kind in ("date", "lunar"):
         _parse_md(str(value), f"rules[{order}].{kind} ")
+    elif kind == "lunar_window":
+        if not isinstance(value, dict):
+            raise ConfigError(f"rules[{order}].lunar_window 应为对象，例如 {{\"from\": -2, \"to\": 1}}")
+        anchor = str(value.get("anchor") or "spring_festival").strip()
+        if anchor != "spring_festival":
+            raise ConfigError(f"rules[{order}].lunar_window.anchor 目前只支持 spring_festival")
+        try:
+            frm = int(value.get("from"))
+            to = int(value.get("to"))
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(f"rules[{order}].lunar_window 需要整数 from / to") from exc
+        if frm > to:
+            raise ConfigError(f"rules[{order}].lunar_window.from 不能大于 to")
+        if abs(frm) > 30 or abs(to) > 30:
+            raise ConfigError(f"rules[{order}].lunar_window 范围请不要超过正负 30 天")
     elif kind == "range":
         if not _RANGE_RE.match(str(value)):
             raise ConfigError(
@@ -259,6 +274,16 @@ def _match_single(rule: Rule, d: date, info: LunarInfo) -> dict[str, Any] | None
         return {"term": info.jieqi} if info.jieqi == spec else None
     if rule.kind == "lunar":
         return {} if _match_lunar(str(rule.value), info) else None
+    if rule.kind == "lunar_window":
+        spec = rule.value if isinstance(rule.value, dict) else {}
+        try:
+            frm, to = int(spec.get("from")), int(spec.get("to"))
+        except (TypeError, ValueError):
+            return None
+        offset = spring_festival_offset(d, info)
+        if frm <= offset <= to:
+            return {"window_index": offset - frm}
+        return None
     if rule.kind == "anniversary":
         return _match_anniversary(rule.value, d, info)
     return None
@@ -418,6 +443,7 @@ def resolve_day(config: Config, packs: dict[str, Pack], d: date) -> DayPlan:
             label=label,
             explicit=rule.wallpaper,
             message_template=rule.message,
+            rotate_index=extra.get("window_index") if rule.kind == "lunar_window" else None,
         )
 
     ambient_today = _best_ambient(config, d)
