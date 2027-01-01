@@ -6,25 +6,35 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import json
 import math
 import os
 import random
+import re
 import shutil
+import subprocess
 import sys
+import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
+import zipfile
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from PySide6.QtCore import (
+    QAbstractAnimation,
     QByteArray,
     QEasingCurve,
     QEvent,
     QEventLoop,
     QMimeData,
+    QObject,
     QParallelAnimationGroup,
     QPoint,
     QPointF,
@@ -44,6 +54,7 @@ from PySide6.QtGui import (
     QBrush,
     QColor,
     QCursor,
+    QDesktopServices,
     QDrag,
     QFont,
     QFontMetrics,
@@ -57,6 +68,7 @@ from PySide6.QtGui import (
     QPen,
     QPixmap,
     QRadialGradient,
+    QTransform,
 )
 from PySide6.QtWidgets import (
     QAbstractButton,
@@ -74,6 +86,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMenu,
+    QMessageBox,
     QPushButton,
     QScrollArea,
     QScrollBar,
@@ -89,12 +102,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from . import __version__
 from . import wallpaper_engine as we
 from . import workshop_catalog as wc
 from .classify import CATEGORIES, UNCATEGORIZED_ID, UNCATEGORIZED_TITLE, classify_text
+from .calendar_cn import get_lunar_info
 from .packs import Pack, load_packs
 from .planner import build_year_plan, iter_changes
-from .rules import DayPlan, load_config, resolve_day
+from .rules import DayPlan, load_config, parse_rule, resolve_day
 from .switcher import set_wallpaper
 
 try:
@@ -116,6 +131,324 @@ MAIN_W, MAIN_H = 1280, 720
 MAIN_MIN_W, MAIN_MIN_H = 780, 520
 VIDEO_EXTS = {".mp4", ".webm", ".mov", ".m4v", ".ogv", ".avi"}
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".avif"}
+
+# ---------- 作者与许可证 ----------
+APP_AUTHOR = "LIYI（李意）"
+APP_COPYRIGHT = "Copyright 2026 李意 (LIYI)"
+APP_LICENSE = "Apache-2.0"
+PROJECT_URL = "https://github.com/YIRANQIANYUN/wallpaper-calendar"
+
+# ---------- 应用内更新（GitHub Releases） ----------
+UPDATE_REPO = "YIRANQIANYUN/wallpaper-calendar"
+UPDATE_API_URL = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
+UPDATE_RELEASE_PAGE = f"https://github.com/{UPDATE_REPO}/releases/latest"
+
+
+def parse_version(text) -> tuple[int, ...]:
+    raw = str(text or "").strip().lower().lstrip("v")
+    m = re.search(r"(\d+(?:\.\d+){0,3})", raw)
+    if not m:
+        return (0,)
+    return tuple(int(x) for x in m.group(1).split("."))
+
+
+def compare_versions(latest, current) -> int:
+    a, b = parse_version(latest), parse_version(current)
+    n = max(len(a), len(b))
+    a = a + (0,) * (n - len(a))
+    b = b + (0,) * (n - len(b))
+    return (a > b) - (a < b)
+
+
+def update_source_url() -> str:
+    return os.environ.get("WALLPAPER_CALENDAR_UPDATE_URL", "").strip() or UPDATE_API_URL
+
+
+def release_to_update_info(data: dict, current: str | None = None) -> dict:
+    """把 GitHub Releases API 的返回（或本地测试清单）解析成更新信息。"""
+    if not isinstance(data, dict):
+        raise RuntimeError("更新服务返回的数据格式不正确")
+    current = current or __version__
+    tag = str(data.get("version") or data.get("tag_name") or data.get("name") or "").strip()
+    version = tag.lstrip("vV") or "0"
+    notes = str(data.get("body") or data.get("notes") or "").strip()
+    page = str(data.get("html_url") or data.get("page_url") or UPDATE_RELEASE_PAGE)
+    assets: list[dict] = []
+    raw_assets = data.get("assets")
+    if isinstance(raw_assets, list):
+        for a in raw_assets:
+            if not isinstance(a, dict):
+                continue
+            name = str(a.get("name") or "").strip()
+            url = str(a.get("browser_download_url") or a.get("download_url") or a.get("url") or "").strip()
+            if not name or not url:
+                continue
+            low = name.lower()
+            if not (low.endswith(".exe") or low.endswith(".zip")):
+                continue
+            try:
+                size = int(a.get("size") or 0)
+            except Exception:
+                size = 0
+            sha = ""
+            dig = str(a.get("digest") or "")
+            if dig.lower().startswith("sha256:"):
+                sha = dig.split(":", 1)[1].strip().lower()
+            if not sha and re.fullmatch(r"[0-9a-fA-F]{64}", str(a.get("sha256") or "").strip()):
+                sha = str(a.get("sha256")).strip().lower()
+            low_score = 0
+            if low.endswith(".exe"):
+                low_score += 4
+                if "wallpapercalendar" in low or "wallpaper-calendar" in low:
+                    low_score += 3
+            elif low.endswith(".zip"):
+                low_score += 2
+                if "windows" in low or "wallpapercalendar" in low:
+                    low_score += 1
+            assets.append({"name": name, "url": url, "size": size, "sha256": sha, "score": low_score})
+    if not assets and data.get("download_url"):
+        url = str(data.get("download_url")).strip()
+        name = str(data.get("asset_name") or Path(urllib.parse.urlparse(url).path).name or "WallpaperCalendar.exe")
+        if not name.lower().endswith((".exe", ".zip")):
+            name += ".exe"
+        assets.append({
+            "name": name,
+            "url": url,
+            "size": int(data.get("size") or 0),
+            "sha256": str(data.get("sha256") or "").strip().lower(),
+            "score": 7 if name.lower().endswith(".exe") else 3,
+        })
+    assets.sort(key=lambda a: (-a["score"], a["name"].lower()))
+    asset = assets[0] if assets else None
+    if asset and not asset["sha256"]:
+        m = re.search(r"(?i)sha256[\s:=]+([0-9a-f]{64})", notes)
+        if m:
+            asset["sha256"] = m.group(1).lower()
+    has_update = compare_versions(version, current) > 0
+    return {
+        "version": version,
+        "tag": tag,
+        "current": current,
+        "has_update": has_update,
+        "notes": notes or "暂无更新说明。",
+        "page_url": page,
+        "asset": asset,
+    }
+
+
+def check_for_update(url: str | None = None, current: str | None = None, timeout: float = 8.0) -> dict:
+    url = url or update_source_url()
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": f"WallpaperCalendar/{__version__}",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(2 * 1024 * 1024)
+        data = json.loads(raw.decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise RuntimeError("还没有发布新版本（GitHub Releases 暂无记录）") from exc
+        if exc.code == 403:
+            raise RuntimeError("GitHub 更新服务暂时限制了请求，请稍后再试") from exc
+        raise RuntimeError(f"检查更新失败（HTTP {exc.code}）") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError("连不上 GitHub 更新服务，请检查网络或代理后重试") from exc
+    except TimeoutError as exc:
+        raise RuntimeError("检查更新超时，请检查网络或代理后重试") from exc
+    except Exception as exc:
+        raise RuntimeError(f"检查更新失败：{exc}") from exc
+    return release_to_update_info(data, current)
+
+
+def download_update_file(url: str, dest: Path, *, sha256: str = "", expected_size: int = 0, progress_cb=None, timeout: float = 30.0) -> Path:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    req = urllib.request.Request(url, headers={"User-Agent": f"WallpaperCalendar/{__version__}"})
+    digest = hashlib.sha256()
+    done = 0
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest, "wb") as fh:
+            try:
+                total = int(resp.headers.get("Content-Length") or expected_size or 0)
+            except Exception:
+                total = int(expected_size or 0)
+            if progress_cb is not None:
+                try:
+                    progress_cb(0, total)
+                except Exception:
+                    pass
+            while True:
+                chunk = resp.read(64 * 1024)
+                if not chunk:
+                    break
+                fh.write(chunk)
+                digest.update(chunk)
+                done += len(chunk)
+                if progress_cb is not None:
+                    try:
+                        progress_cb(done, total)
+                    except Exception:
+                        pass
+    except urllib.error.HTTPError as exc:
+        try:
+            dest.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise RuntimeError(f"下载更新失败（HTTP {exc.code}）") from exc
+    except urllib.error.URLError as exc:
+        try:
+            dest.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise RuntimeError("下载更新失败：连不上下载服务器，请检查网络或代理") from exc
+    except Exception:
+        try:
+            dest.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
+    if sha256 and digest.hexdigest().lower() != sha256.strip().lower():
+        try:
+            dest.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise RuntimeError("安装包校验失败（SHA-256 不一致），已取消更新")
+    if expected_size and done != expected_size:
+        try:
+            dest.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise RuntimeError("安装包大小不完整，已取消更新")
+    return dest
+
+
+def prepare_update_exe(info: dict, staging_dir: Path, progress_cb=None) -> Path:
+    """下载并校验更新包；如果是 zip，则从中取出 WallpaperCalendar.exe。"""
+    asset = info.get("asset")
+    if not asset:
+        raise RuntimeError("这个新版本还没有提供可下载的安装包")
+    if staging_dir.exists():
+        shutil.rmtree(staging_dir, ignore_errors=True)
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(asset["name"]).name) or "WallpaperCalendar.exe"
+    downloaded = download_update_file(
+        asset["url"],
+        staging_dir / safe_name,
+        sha256=str(asset.get("sha256") or ""),
+        expected_size=int(asset.get("size") or 0),
+        progress_cb=progress_cb,
+    )
+    new_exe = staging_dir / "WallpaperCalendar.new.exe"
+    if safe_name.lower().endswith(".zip"):
+        try:
+            with zipfile.ZipFile(downloaded, "r") as zf:
+                names = [n for n in zf.namelist() if not n.endswith("/") and Path(n).name.lower() == "wallpapercalendar.exe"]
+                if not names:
+                    raise RuntimeError("更新包里没有找到 WallpaperCalendar.exe")
+                names.sort(key=lambda n: (n.count("/"), len(n)))
+                with zf.open(names[0], "r") as src, open(new_exe, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+        except zipfile.BadZipFile as exc:
+            raise RuntimeError("更新包不是有效的 zip 文件") from exc
+        finally:
+            try:
+                downloaded.unlink(missing_ok=True)
+            except Exception:
+                pass
+    else:
+        if new_exe.exists():
+            new_exe.unlink()
+        downloaded.replace(new_exe)
+    try:
+        size = new_exe.stat().st_size
+        with open(new_exe, "rb") as fh:
+            head = fh.read(2)
+    except Exception as exc:
+        raise RuntimeError(f"读取更新程序失败：{exc}") from exc
+    if head != b"MZ" or size < 1024:
+        try:
+            new_exe.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise RuntimeError("下载的文件不是有效的 Windows 可执行程序，已取消更新")
+    return new_exe
+
+
+def _ps_literal(value: str) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def write_update_script(new_exe: Path, target_exe: Path, wait_pid: int, *, launch: bool = True) -> Path:
+    """生成替换脚本：等旧进程退出 → 复制新 exe 覆盖旧 exe → 启动新版本。"""
+    script = new_exe.parent / "apply_update.ps1"
+    log = new_exe.parent / "apply_update.log"
+    launch_ps = "$true" if launch else "$false"
+    body = f"""$ErrorActionPreference = 'Stop'
+$waitPid = {int(wait_pid)}
+$newExe = {_ps_literal(str(new_exe))}
+$targetExe = {_ps_literal(str(target_exe))}
+$logFile = {_ps_literal(str(log))}
+$launch = {launch_ps}
+function Write-Log($m) {{ try {{ Add-Content -LiteralPath $logFile -Value ("[" + (Get-Date -Format "HH:mm:ss") + "] " + $m) -Encoding UTF8 }} catch {{ }} }}
+try {{
+  Write-Log "update script started; pid=$waitPid target=$targetExe"
+  if ($waitPid -gt 0) {{
+    for ($i = 0; $i -lt 160; $i++) {{
+      $p = Get-Process -Id $waitPid -ErrorAction SilentlyContinue
+      if ($null -eq $p) {{ break }}
+      Start-Sleep -Milliseconds 250
+    }}
+  }}
+  $copied = $false
+  for ($i = 0; $i -lt 80; $i++) {{
+    try {{
+      Copy-Item -LiteralPath $newExe -Destination $targetExe -Force -ErrorAction Stop
+      $copied = $true
+      break
+    }} catch {{
+      Start-Sleep -Milliseconds 250
+    }}
+  }}
+  if ($copied) {{
+    Write-Log "copied to target"
+    if ($launch) {{ Start-Process -FilePath $targetExe -WorkingDirectory (Split-Path -Parent $targetExe) }}
+  }} else {{
+    Write-Log "copy failed; launching downloaded copy"
+    if ($launch) {{ Start-Process -FilePath $newExe -WorkingDirectory (Split-Path -Parent $newExe) }}
+  }}
+  Start-Sleep -Milliseconds 600
+  if ($copied) {{ try {{ Remove-Item -LiteralPath $newExe -Force -ErrorAction SilentlyContinue }} catch {{ }} }}
+}} catch {{
+  Write-Log ("error: " + $_.Exception.Message)
+}}
+try {{ Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue }} catch {{ }}
+"""
+    script.write_text(body, encoding="utf-8-sig")
+    return script
+
+
+def launch_update_script(script: Path, *, wait: bool = False) -> int:
+    cmd = [
+        "powershell.exe",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-WindowStyle",
+        "Hidden",
+        "-File",
+        str(script),
+    ]
+    flags = 0
+    if os.name == "nt":
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    proc = subprocess.Popen(cmd, creationflags=flags, close_fds=True)
+    if wait:
+        return int(proc.wait(timeout=60))
+    return 0
+
 
 PALETTES = {
     "dark": {
@@ -304,6 +637,41 @@ def draw_pix_fill(p: QPainter, pix: QPixmap, rect: QRectF, opacity: float = 1.0)
     p.restore()
 
 
+def screen_geo_for(widget: QWidget | None = None, point: QPoint | None = None) -> QRect:
+    """返回窗口/坐标所在显示器的可用区域，避免多屏时把窗口甩到主显示器。"""
+    scr = None
+    if point is not None:
+        scr = QApplication.screenAt(point)
+    if scr is None and widget is not None:
+        try:
+            scr = widget.screen()
+        except Exception:
+            scr = None
+    if scr is None:
+        scr = QApplication.primaryScreen()
+    return scr.availableGeometry() if scr is not None else QRect(0, 0, 1920, 1080)
+
+
+def screen_geo_for_rect(rect: QRect, widget: QWidget | None = None) -> QRect:
+    """按与窗口重叠面积最大的显示器选屏：跨屏 / 位于两屏交界时也不会误判回主屏。"""
+    best = None
+    best_area = -1
+    try:
+        screens = QApplication.screens()
+    except Exception:
+        screens = []
+    for scr in screens:
+        g = scr.geometry()
+        inter = g.intersected(rect)
+        area = max(0, inter.width()) * max(0, inter.height())
+        if area > best_area:
+            best_area = area
+            best = scr
+    if best is None:
+        return screen_geo_for(widget, rect.center())
+    return best.availableGeometry()
+
+
 GRAIN_TILES: dict[str, QPixmap] = {}
 
 
@@ -378,6 +746,11 @@ def _lens_src(src: QRectF, mag: float) -> QRectF:
     return src.adjusted(dw, dh, -dw, -dh)
 
 
+def RF() -> float:
+    """当前液态折射强度 0~1：0 = 完全扁平（Win11 式实色），1 = 完整液态玻璃。"""
+    return max(0.0, min(1.0, float(APPEARANCE.get("refraction", 100)) / 100.0))
+
+
 def _mix_color(a: QColor, b: QColor, t: float) -> QColor:
     """两色线性插值（含 alpha）：t=0 返回 a，t=1 返回 b。用于扁平↔液态材质连续变形。"""
     t = max(0.0, min(1.0, t))
@@ -391,6 +764,17 @@ def _mix_color(a: QColor, b: QColor, t: float) -> QColor:
         int(round(a.blue() + (b.blue() - a.blue()) * t)),
         int(round(a.alpha() + (b.alpha() - a.alpha()) * t)),
     )
+
+
+def _css_color(s: str) -> QColor:
+    """把调色板里的 rgba(r, g, b, a) / #hex 字符串解析成 QColor（a 支持 0~1 小数）。"""
+    m = re.match(r"rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([\d.]+)\s*)?\)", str(s).strip())
+    if m:
+        a = float(m.group(4)) if m.group(4) is not None else 1.0
+        if a <= 1.0:
+            a *= 255.0
+        return QColor(int(m.group(1)), int(m.group(2)), int(m.group(3)), int(round(a)))
+    return QColor(s)
 
 
 def paint_liquid_glass(
@@ -696,15 +1080,25 @@ def make_glyph(name: str, size: int = 20, color: str | None = None) -> QIcon:
         p.drawEllipse(QPointF(s * 0.43, s * 0.43), s * 0.25, s * 0.25)
         p.drawLine(QPointF(s * 0.61, s * 0.61), QPointF(s * 0.84, s * 0.84))
     elif name == "settings":
-        # 简洁线性齿轮：中心孔 + 圆环 + 8 个圆头齿
-        p.drawEllipse(QPointF(c, c), s * 0.11, s * 0.11)
-        p.drawEllipse(QPointF(c, c), s * 0.27, s * 0.27)
-        for i in range(8):
-            ang = i * math.pi / 4 + math.pi / 8
-            p.drawLine(
-                QPointF(c + math.cos(ang) * s * 0.29, c + math.sin(ang) * s * 0.29),
-                QPointF(c + math.cos(ang) * s * 0.41, c + math.sin(ang) * s * 0.41),
-            )
+        # 极简调节滑杆（Android / iOS 常见的「设置 / 调节」语义）：三条圆头横线 + 三个小圆点，
+        # 不再画复杂齿轮，20px 下也清晰、克制
+        rows = (
+            (5.0, 7.2, 2.05),
+            (10.0, 12.9, 2.05),
+            (15.0, 8.6, 2.05),
+        )
+        for y, kx, kr in rows:
+            yv = y * k20
+            xv = kx * k20
+            rv = kr * k20
+            gap = rv + 1.55 * k20
+            p.drawLine(QPointF(3.0 * k20, yv), QPointF(max(3.0 * k20, xv - gap), yv))
+            p.drawLine(QPointF(min(17.0 * k20, xv + gap), yv), QPointF(17.0 * k20, yv))
+            p.save()
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(color))
+            p.drawEllipse(QPointF(xv, yv), rv, rv)
+            p.restore()
     p.end()
     return QIcon(pm)
 
@@ -830,6 +1224,16 @@ def app_qss() -> str:
     QPushButton#searchClearBtn {{ color: {c['accent']}; background: transparent; border: 0; padding: 4px 8px; font-size: 12.5px; font-weight: 600; }}
     QPushButton#searchClearBtn:hover {{ color: {c['accent2']}; background: transparent; }}
     QPushButton#searchClearBtn:pressed {{ color: {c['accent']}; background: transparent; }}
+    QPushButton#alphaJumpBtn {{ color: {c['qss_text']}; background: {c['btn_bg']}; border: 1px solid {c['btn_border']}; border-radius: 16px; padding: 0; font-size: 11px; font-weight: 800; letter-spacing: 0.2px; }}
+    QPushButton#alphaJumpBtn:hover {{ background: {c['btn_hover']}; border-color: {c['btn_hover_border']}; }}
+    QPushButton#alphaJumpBtn:checked {{ color: {c['accent_text']}; background: {c['accent']}; border-color: transparent; }}
+    QPushButton#alphaLetterBtn {{ color: {c['qss_text']}; background: transparent; border: 1px solid transparent; border-radius: 9px; padding: 0; font-size: 11px; font-weight: 700; }}
+    QPushButton#alphaLetterBtn:hover {{ background: {c['btn_hover']}; border-color: {c['btn_hover_border']}; }}
+    QPushButton#alphaLetterBtn:checked {{ color: {c['accent_text']}; background: {c['accent']}; border-color: transparent; }}
+    QPushButton#alphaLetterBtn:disabled {{ color: {c['disabled_fg']}; background: transparent; border-color: transparent; }}
+    QPushButton#alphaAllBtn {{ color: {c['qss_muted']}; background: transparent; border: 0; padding: 0; border-radius: 9px; font-size: 11px; font-weight: 600; }}
+    QPushButton#alphaAllBtn:hover {{ color: {c['qss_text']}; background: {c['btn_hover']}; }}
+    QPushButton#alphaAllBtn:disabled {{ color: {c['disabled_fg']}; background: transparent; }}
     QPushButton#iconBtn {{ background: {c['btn_bg']}; border: 1px solid {c['btn_border']}; border-radius: 17px; padding: 0; }}
     QPushButton#iconBtn:hover {{ background: {c['btn_hover']}; border-color: {c['btn_hover_border']}; }}
     QPushButton#closeBtn {{ background: {c['btn_bg']}; border: 1px solid {c['btn_border']}; border-radius: 17px; padding: 0; }}
@@ -861,6 +1265,8 @@ def app_qss() -> str:
     QPushButton#onboardSkipBtn:hover {{ color: {c['qss_text']}; background: {c['btn_bg']}; }}
     QLabel#onboardTitle {{ color: {c['qss_text']}; font-size: 34px; font-weight: 800; }}
     QLabel#onboardSub {{ color: {c['qss_muted']}; font-size: 13.5px; font-weight: 600; }}
+    QLabel#alphaTitle {{ color: {c['qss_text']}; font-size: 12.5px; font-weight: 700; }}
+    QLabel#alphaSub {{ color: {c['qss_muted']}; font-size: 10.5px; font-weight: 600; }}
     QLineEdit#setInput {{ color: {c['qss_text']}; background: {c['btn_bg']}; border: 1px solid {c['btn_border']}; border-radius: 13px; padding: 0 11px; font-size: 12px; font-weight: 600; selection-background-color: {c['accent']}; selection-color: #FFFFFF; }}
     QLineEdit#setInput:focus {{ border-color: {c['accent']}; background: {c['btn_hover']}; }}
     QLineEdit#setInput:disabled {{ color: {c['disabled_fg']}; background: {c['disabled_bg']}; border-color: {c['disabled_border']}; }}
@@ -904,6 +1310,8 @@ class CardItem:
     workshop_id: str = ""
     online: bool = False
     subscriptions: int = 0
+    # 成人 / 限制级（18+）内容：设置里默认过滤，不展示、不参与随机与排期套用
+    adult: bool = False
 
 
 CAT_LIST = [
@@ -1888,12 +2296,120 @@ class DragGhost(QWidget):
         p.end()
 
 
+_ALPHA_INITIAL_BOUNDS: list[tuple[int, str]] = [
+    (0xB0A1, "A"), (0xB0C5, "B"), (0xB2C1, "C"), (0xB4EE, "D"),
+    (0xB6EA, "E"), (0xB7A2, "F"), (0xB8C1, "G"), (0xB9FE, "H"),
+    (0xBBF7, "J"), (0xBFA6, "K"), (0xC0AC, "L"), (0xC2E8, "M"),
+    (0xC4C3, "N"), (0xC5B6, "O"), (0xC5BE, "P"), (0xC6DA, "Q"),
+    (0xC8BB, "R"), (0xC8F6, "S"), (0xCBFA, "T"), (0xCDDA, "W"),
+    (0xCEF4, "X"), (0xD1B9, "Y"), (0xD4D1, "Z"), (0xD7FA, "#"),
+]
+
+
+def title_initial(text: str) -> str:
+    """壁纸名称首字母：英文按首字母，中文按拼音首字母（GB2312 一级字库），数字/符号归 #。"""
+    for ch in str(text or "").strip():
+        if "a" <= ch <= "z" or "A" <= ch <= "Z":
+            return ch.upper()
+        if "0" <= ch <= "9":
+            return "#"
+        code = ord(ch)
+        if 0x4E00 <= code <= 0x9FFF:
+            try:
+                raw = ch.encode("gb2312")
+            except UnicodeEncodeError:
+                return "#"
+            if len(raw) >= 2:
+                val = (raw[0] << 8) | raw[1]
+            elif raw:
+                val = raw[0] << 8
+            else:
+                return "#"
+            for i in range(len(_ALPHA_INITIAL_BOUNDS) - 1):
+                lo, letter = _ALPHA_INITIAL_BOUNDS[i]
+                hi, _ = _ALPHA_INITIAL_BOUNDS[i + 1]
+                if lo <= val < hi:
+                    return letter
+            return "#"
+        if ch.isalnum() or "\u3040" <= ch <= "\u30ff" or "\uac00" <= ch <= "\ud7af":
+            return "#"
+        # 跳过开头的标点、括号、装饰符号，继续看后面的有效字符
+    return "#"
+
+
+class AlphaJumpPanel(GlassFrame):
+    """壁纸库右侧 A–Z 快速跳转弹框：按首字母筛选并回到列表顶部。"""
+
+    letterPicked = Signal(str)
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(20, parent=parent)
+        self.setObjectName("alphaPanel")
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setFixedWidth(184)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 11, 12, 12)
+        lay.setSpacing(6)
+        head = QHBoxLayout()
+        head.setSpacing(6)
+        title = QLabel("首字母跳转")
+        title.setObjectName("alphaTitle")
+        head.addWidget(title)
+        head.addStretch(1)
+        mark = QLabel("A–Z")
+        mark.setProperty("role", "faint")
+        mark.setStyleSheet("font-size: 10px; font-weight: 700; letter-spacing: 0.8px;")
+        head.addWidget(mark)
+        lay.addLayout(head)
+        sub = QLabel("记不住全名？点首字母快速找")
+        sub.setObjectName("alphaSub")
+        lay.addWidget(sub)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(5)
+        grid.setVerticalSpacing(5)
+        grid.setContentsMargins(0, 2, 0, 0)
+        self.buttons: dict[str, QPushButton] = {}
+        letters = [chr(ord("A") + i) for i in range(26)] + ["#"]
+        for i, letter in enumerate(letters):
+            btn = QPushButton(letter)
+            btn.setObjectName("alphaLetterBtn")
+            btn.setFixedSize(34, 28)
+            btn.setCheckable(True)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setFocusPolicy(Qt.NoFocus)
+            btn.clicked.connect(lambda checked=False, l=letter: self.letterPicked.emit(l))
+            grid.addWidget(btn, i // 4, i % 4)
+            self.buttons[letter] = btn
+        lay.addLayout(grid)
+        lay.addSpacing(2)
+        self.all_btn = QPushButton("显示全部壁纸")
+        self.all_btn.setObjectName("alphaAllBtn")
+        self.all_btn.setFixedHeight(27)
+        self.all_btn.setCursor(Qt.PointingHandCursor)
+        self.all_btn.setFocusPolicy(Qt.NoFocus)
+        self.all_btn.clicked.connect(lambda: self.letterPicked.emit(""))
+        lay.addWidget(self.all_btn)
+        self.adjustSize()
+
+    def set_counts(self, counts: dict[str, int], active: str) -> None:
+        for letter, btn in self.buttons.items():
+            cnt = int(counts.get(letter, 0))
+            btn.setEnabled(cnt > 0)
+            btn.setChecked(letter == active)
+            label = "数字 / 符号" if letter == "#" else letter
+            btn.setToolTip(f"{label} · {cnt} 张壁纸" if cnt else f"{label} · 暂无壁纸")
+        self.all_btn.setEnabled(bool(active))
+        self.all_btn.setText("显示全部壁纸" if not active else f"清除首字母「{active}」")
+
+
 class LibraryPage(QWidget):
     def __init__(self, win: "MainWindow"):
         super().__init__()
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.win = win
         self.search_query = ""
+        self.letter_filter = ""
+        self._alpha_anim: QParallelAnimationGroup | None = None
         self.sections: dict[str, CategorySection] = {}
         self.dragging_id: str | None = None
         self._drag_pending = None
@@ -2025,7 +2541,141 @@ class LibraryPage(QWidget):
             self.scroll.verticalScrollBar().valueChanged.connect(self.win.notify_glass)
         except Exception:
             pass
+
+        # 右侧悬浮“A–Z”入口：点一下向左展开首字母快速跳转框
+        self.alpha_btn = QPushButton("A–Z", self)
+        self.alpha_btn.setObjectName("alphaJumpBtn")
+        self.alpha_btn.setFixedSize(46, 34)
+        self.alpha_btn.setCheckable(True)
+        self.alpha_btn.setCursor(Qt.PointingHandCursor)
+        self.alpha_btn.setToolTip("按壁纸名称首字母快速跳转（点一下展开）")
+        self.alpha_btn.setFocusPolicy(Qt.NoFocus)
+        self.alpha_btn.clicked.connect(lambda checked=False: self._toggle_alpha_panel(bool(checked)))
+        self.alpha_panel = AlphaJumpPanel(self)
+        self.alpha_panel.hide()
+        self.alpha_panel.letterPicked.connect(self._pick_letter)
+        self._layout_alpha_widgets()
+        QTimer.singleShot(0, self._layout_alpha_widgets)
         self.refresh_apply_bar()
+
+    # ---------- 右侧 A–Z 首字母快速跳转 ----------
+    def _alpha_btn_pos(self) -> QPoint:
+        return QPoint(max(12, self.width() - 14 - self.alpha_btn.width()), TOPBAR_H + 78)
+
+    def _alpha_panel_pos(self) -> QPoint:
+        panel = self.alpha_panel
+        x = self.alpha_btn.x() - panel.width() - 10
+        y = self.alpha_btn.y() - 4
+        y = max(TOPBAR_H + 8, min(y, self.height() - panel.height() - 16))
+        return QPoint(max(8, x), max(TOPBAR_H + 8, y))
+
+    def _layout_alpha_widgets(self) -> None:
+        if not hasattr(self, "alpha_btn"):
+            return
+        self.alpha_btn.show()
+        self.alpha_btn.move(self._alpha_btn_pos())
+        self.alpha_btn.raise_()
+        if self._alpha_anim is None or self._alpha_anim.state() != QAbstractAnimation.State.Running:
+            self.alpha_panel.move(self._alpha_panel_pos())
+        if self.alpha_panel.isVisible():
+            self.alpha_panel.raise_()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._layout_alpha_widgets()
+
+    def _toggle_alpha_panel(self, show: bool | None = None) -> None:
+        panel = self.alpha_panel
+        if show is None:
+            show = not panel.isVisible()
+        self.alpha_btn.setChecked(bool(show))
+        if self._alpha_anim is not None:
+            try:
+                self._alpha_anim.stop()
+                self._alpha_anim.deleteLater()
+            except Exception:
+                pass
+            self._alpha_anim = None
+        effect = panel.graphicsEffect()
+        if not isinstance(effect, QGraphicsOpacityEffect):
+            effect = QGraphicsOpacityEffect(panel)
+            panel.setGraphicsEffect(effect)
+        effect.setOpacity(1.0)
+        if show:
+            self._layout_alpha_widgets()
+            target = self._alpha_panel_pos()
+            animated = bool(APPEARANCE.get("animations", True))
+            if animated:
+                start_pos = target + QPoint(12, 0)
+                panel.move(start_pos)
+                effect.setOpacity(0.0)
+            else:
+                panel.move(target)
+            panel.show()
+            panel.raise_()
+            if not animated:
+                return
+            group = QParallelAnimationGroup(self)
+            fade = QPropertyAnimation(effect, b"opacity", self)
+            fade.setDuration(150)
+            fade.setStartValue(0.0)
+            fade.setEndValue(1.0)
+            slide = QPropertyAnimation(panel, b"pos", self)
+            slide.setDuration(180)
+            slide.setStartValue(start_pos)
+            slide.setEndValue(target)
+            slide.setEasingCurve(bezier_ease(0.22, 1.0, 0.36, 1.0))
+            group.addAnimation(fade)
+            group.addAnimation(slide)
+            self._alpha_anim = group
+            group.start()
+        else:
+            if not panel.isVisible():
+                return
+            if not APPEARANCE.get("animations", True):
+                panel.hide()
+                return
+            group = QParallelAnimationGroup(self)
+            fade = QPropertyAnimation(effect, b"opacity", self)
+            fade.setDuration(110)
+            fade.setStartValue(effect.opacity())
+            fade.setEndValue(0.0)
+            slide = QPropertyAnimation(panel, b"pos", self)
+            slide.setDuration(140)
+            slide.setStartValue(panel.pos())
+            slide.setEndValue(panel.pos() + QPoint(10, 0))
+            group.addAnimation(fade)
+            group.addAnimation(slide)
+
+            def finished() -> None:
+                if self._alpha_anim is group:
+                    self._alpha_anim = None
+                    panel.hide()
+                    effect.setOpacity(1.0)
+                    panel.move(self._alpha_panel_pos())
+
+            group.finished.connect(finished)
+            self._alpha_anim = group
+            group.start()
+
+    def _pick_letter(self, letter: str) -> None:
+        if letter == "":
+            if not self.letter_filter:
+                if self.alpha_panel.isVisible():
+                    self._toggle_alpha_panel(False)
+                return
+            self.letter_filter = ""
+        else:
+            self.letter_filter = "" if self.letter_filter == letter else letter
+        self.scroll.verticalScrollBar().setValue(0)
+        self.rebuild()
+        if self.alpha_panel.isVisible():
+            self._toggle_alpha_panel(False)
+
+    def hideEvent(self, event) -> None:
+        super().hideEvent(event)
+        if getattr(self, "alpha_panel", None) is not None and self.alpha_panel.isVisible():
+            self._toggle_alpha_panel(False)
 
     def refresh_apply_bar(self) -> None:
         """按是否已套用预设更新主按钮文案，跳过引导的用户始终有明确入口。"""
@@ -2064,10 +2714,24 @@ class LibraryPage(QWidget):
             if w is not None and w is not self.top_wrap:
                 w.deleteLater()
         self.sections = {}
-        items_all = self.win.cards
+        items_all = self.win.visible_cards()
         self.vbox.addWidget(self.top_wrap)
         query = (self.search_query or "").strip()
         tokens = [t for t in query.lower().split() if t]
+        # 首字母计数基于“当前搜索条件下”的全部匹配壁纸，不受首字母筛选自身影响
+        search_matched: list[CardItem] = []
+        for cat in CAT_LIST:
+            items = self.win.items_in(cat["id"])
+            if tokens:
+                items = [it for it in items if self._card_matches(it, tokens)]
+            search_matched.extend(items)
+        counts: dict[str, int] = {}
+        for it in search_matched:
+            ini = title_initial(it.title)
+            counts[ini] = counts.get(ini, 0) + 1
+        if getattr(self, "letter_filter", "") and counts.get(self.letter_filter, 0) == 0:
+            self.letter_filter = ""
+        self.alpha_panel.set_counts(counts, self.letter_filter)
         pending = len(self.win.items_in(UNCATEGORIZED_ID))
         own = sum(1 for it in items_all if it.upload)
         self.stat_total.set_value(len(items_all))
@@ -2077,42 +2741,58 @@ class LibraryPage(QWidget):
 
         shown = 0
         built: list[CategorySection] = []
+        filtering = bool(tokens or self.letter_filter)
         for cat in CAT_LIST:
             items = self.win.items_in(cat["id"])
             if tokens:
                 items = [it for it in items if self._card_matches(it, tokens)]
-                if not items:
-                    continue
+            if self.letter_filter:
+                items = [it for it in items if title_initial(it.title) == self.letter_filter]
+            if filtering and not items:
+                continue
             sec = CategorySection(cat, items, self)
             self.sections[cat["id"]] = sec
             built.append(sec)
             shown += len(items)
 
-        if tokens:
+        if filtering:
             bar = GlassFrame(22)
             bl = QHBoxLayout(bar)
             bl.setContentsMargins(18, 8, 14, 8)
             bl.setSpacing(10)
-            lab = QLabel(f"搜索「{query}」 · 找到 {shown} 张壁纸")
-            lab.setStyleSheet("font-size: 12.5px; font-weight: 600;")
+            parts: list[str] = []
+            if tokens:
+                parts.append(f"搜索「{query}」")
+            if self.letter_filter:
+                parts.append("首字母「#」" if self.letter_filter == "#" else f"首字母「{self.letter_filter}」")
+            lab = QLabel(f"{' · '.join(parts)} · 找到 {shown} 张壁纸")
+            lab.setStyleSheet("font-size: 12.5px; font-weight: 700;")
             bl.addWidget(lab, 1)
             if shown == 0:
-                tip = QLabel("试试搜「圣诞」「雪」「视频」「场景」或分组名")
+                tip = QLabel("换个首字母，或直接点右侧 A–Z 显示全部")
                 tip.setProperty("role", "muted")
                 tip.setStyleSheet("font-size: 11.5px; font-weight: 600;")
                 bl.addWidget(tip, 0)
-            clear_btn = QPushButton("清除搜索")
-            clear_btn.setObjectName("searchClearBtn")
-            clear_btn.setFixedHeight(28)
-            clear_btn.setCursor(Qt.PointingHandCursor)
-            clear_btn.clicked.connect(self._clear_search)
-            bl.addWidget(clear_btn, 0)
+            if self.letter_filter:
+                letter_btn = QPushButton("清除首字母")
+                letter_btn.setObjectName("searchClearBtn")
+                letter_btn.setFixedHeight(28)
+                letter_btn.setCursor(Qt.PointingHandCursor)
+                letter_btn.clicked.connect(lambda: self._pick_letter(""))
+                bl.addWidget(letter_btn, 0)
+            if tokens:
+                clear_btn = QPushButton("清除搜索")
+                clear_btn.setObjectName("searchClearBtn")
+                clear_btn.setFixedHeight(28)
+                clear_btn.setCursor(Qt.PointingHandCursor)
+                clear_btn.clicked.connect(self._clear_search)
+                bl.addWidget(clear_btn, 0)
             self.vbox.addWidget(bar)
 
         for sec in built:
             self.vbox.addWidget(sec)
 
-        if tokens and shown == 0:
+        if filtering and shown == 0:
             empty = GlassFrame(22)
             el = QVBoxLayout(empty)
             el.setContentsMargins(24, 22, 24, 22)
@@ -2121,15 +2801,15 @@ class LibraryPage(QWidget):
             t1 = QLabel("没有找到匹配的壁纸")
             t1.setProperty("role", "groupTitle")
             t1.setAlignment(Qt.AlignCenter)
-            t2 = QLabel("换个关键词试试，或清除搜索查看全部壁纸。")
+            t2 = QLabel("换个关键词或首字母试试，或点右侧 A–Z 显示全部壁纸。")
             t2.setProperty("role", "muted")
             t2.setAlignment(Qt.AlignCenter)
             t2.setStyleSheet("font-size: 12px; font-weight: 600;")
-            b1 = QPushButton("清除搜索")
+            b1 = QPushButton("显示全部壁纸")
             b1.setObjectName("primaryBtn")
             b1.setFixedHeight(32)
             b1.setCursor(Qt.PointingHandCursor)
-            b1.clicked.connect(self._clear_search)
+            b1.clicked.connect(self._clear_all_filters)
             el.addWidget(t1)
             el.addWidget(t2)
             el.addSpacing(4)
@@ -2137,9 +2817,17 @@ class LibraryPage(QWidget):
             self.vbox.addWidget(empty)
 
         self.vbox.addStretch(1)
-        QTimer.singleShot(0, lambda: self.scroll.verticalScrollBar().setValue(0 if tokens else scroll_val))
+        QTimer.singleShot(0, lambda: self.scroll.verticalScrollBar().setValue(0 if filtering else scroll_val))
         if flash_id:
             QTimer.singleShot(60, lambda: self._reveal(flash_id))
+
+    def _clear_all_filters(self) -> None:
+        self.letter_filter = ""
+        sb = getattr(self.win.topbar, "search_box", None)
+        if sb is not None and (self.search_query or "").strip():
+            sb.clear_search()
+        else:
+            self.rebuild()
 
     def _clear_search(self) -> None:
         sb = getattr(self.win.topbar, "search_box", None)
@@ -2640,16 +3328,736 @@ class SchedulePage(QWidget):
         self.update()
 
 
+class EventDialog(QDialog):
+    """右键日期后弹出的「设为生日 / 纪念日」小对话框。"""
+
+    def __init__(self, win: "MainWindow", d: date, event: dict | None = None, preset_kind: str = "birthday"):
+        super().__init__(win)
+        self.win = win
+        self.d = d
+        # 注意：不能用 self.event —— 会遮住 QObject.event() 虚函数，导致 QDialog 一构造就报错
+        self.event_data = dict(event) if event else None
+        self.info = get_lunar_info(d)
+        self.result_event: dict | None = None
+        kind = (event or {}).get("kind") or preset_kind
+        self._kind = kind if kind in ("birthday", "anniversary") else "birthday"
+        self._calendar = (event or {}).get("calendar") or "solar"
+        if self._calendar not in ("solar", "lunar"):
+            self._calendar = "solar"
+        self._was_enabled = bool((event or {}).get("enabled", True))
+        self._existing_id = (event or {}).get("id")
+        pack0 = str((event or {}).get("pack") or "anniversary")
+        self._pack = pack0 if pack0 in win.packs else "anniversary"
+
+        self.setWindowTitle("自定义生日 / 纪念日")
+        self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setModal(True)
+        self.setStyleSheet(self._dialog_qss())
+        self._build()
+        self._load_values()
+
+    def _dialog_qss(self) -> str:
+        c = P()
+        border = c["border"]
+        bcss = f"rgba({border.red()}, {border.green()}, {border.blue()}, {border.alpha()})"
+        return app_qss() + f"""
+        QFrame#eventCard {{ background: {c['qss_dialog_bg']}; border: 1px solid {bcss}; border-radius: 22px; }}
+        QLabel#evKicker {{ color: {c['faint']}; font-size: 10px; font-weight: 700; letter-spacing: 1.6px; }}
+        QLabel#evTitle {{ color: {c['qss_text']}; font-size: 21px; font-weight: 800; }}
+        QLabel#evSub {{ color: {c['qss_muted']}; font-size: 11.5px; font-weight: 600; }}
+        QFrame#evDateChip {{ background: {c['btn_bg']}; border: 1px solid {c['btn_border']}; border-radius: 14px; }}
+        QLabel#evDateMain {{ color: {c['qss_text']}; font-size: 13px; font-weight: 700; }}
+        QLabel#evDateLunar {{ color: {c['qss_muted']}; font-size: 11px; font-weight: 600; }}
+        QLabel#evField {{ color: {c['qss_muted']}; font-size: 11.5px; font-weight: 700; }}
+        QLabel#evHint {{ color: {c['faint']}; font-size: 10.5px; font-weight: 600; }}
+        QLabel#evError {{ color: {c['danger']}; font-size: 11.5px; font-weight: 600; }}
+        QLineEdit#setInput {{ font-size: 12.5px; border-radius: 13px; }}
+        QPushButton#evTypeBtn {{ color: {c['tab_fg']}; background: {c['btn_bg']}; border: 1px solid {c['btn_border']}; border-radius: 16px; padding: 0 12px; font-size: 12.5px; font-weight: 700; }}
+        QPushButton#evTypeBtn:hover {{ background: {c['btn_hover']}; color: {c['qss_text']}; }}
+        QPushButton#evTypeBtn:checked {{ color: {c['accent_text']}; background: {c['accent']}; border-color: transparent; }}
+        QPushButton#evSelectBtn {{ color: {c['qss_text']}; background: {c['btn_bg']}; border: 1px solid {c['btn_border']}; border-radius: 13px; padding: 0 14px; font-size: 12.5px; font-weight: 700; text-align: left; }}
+        QPushButton#evSelectBtn:hover {{ background: {c['btn_hover']}; }}
+        QPushButton#evCloseBtn {{ color: {c['qss_muted']}; background: transparent; border: 0; border-radius: 14px; font-size: 17px; font-weight: 700; padding: 0; }}
+        QPushButton#evCloseBtn:hover {{ color: {c['qss_text']}; background: {c['btn_bg']}; }}
+        """
+
+    def _build(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        self.card = QFrame()
+        self.card.setObjectName("eventCard")
+        outer.addWidget(self.card)
+        lay = QVBoxLayout(self.card)
+        lay.setContentsMargins(26, 16, 26, 16)
+        lay.setSpacing(0)
+
+        # header
+        head = QHBoxLayout()
+        head.setSpacing(10)
+        left = QVBoxLayout()
+        left.setSpacing(3)
+        self.kicker = QLabel("CUSTOM DAY · 自定义日子")
+        self.kicker.setObjectName("evKicker")
+        self.title = QLabel("设为生日")
+        self.title.setObjectName("evTitle")
+        left.addWidget(self.kicker)
+        left.addWidget(self.title)
+        head.addLayout(left, 1)
+        self.close_btn = QPushButton("×")
+        self.close_btn.setObjectName("evCloseBtn")
+        self.close_btn.setFixedSize(30, 30)
+        self.close_btn.setCursor(Qt.PointingHandCursor)
+        self.close_btn.clicked.connect(self.reject)
+        head.addWidget(self.close_btn, 0, Qt.AlignTop)
+        lay.addLayout(head)
+
+        self.sub = QLabel("给这一天一个名字，每年到这天自动换成纪念日壁纸，并在当天提醒你。")
+        self.sub.setObjectName("evSub")
+        self.sub.setWordWrap(True)
+        lay.addSpacing(4)
+        lay.addWidget(self.sub)
+        lay.addSpacing(14)
+
+        # date chip
+        self.date_chip = QFrame()
+        self.date_chip.setObjectName("evDateChip")
+        dcl = QVBoxLayout(self.date_chip)
+        dcl.setContentsMargins(15, 10, 15, 10)
+        dcl.setSpacing(2)
+        self.date_main = QLabel("")
+        self.date_main.setObjectName("evDateMain")
+        self.date_sub = QLabel("")
+        self.date_sub.setObjectName("evDateLunar")
+        self.date_sub.setWordWrap(True)
+        dcl.addWidget(self.date_main)
+        dcl.addWidget(self.date_sub)
+        lay.addWidget(self.date_chip)
+        lay.addSpacing(10)
+
+        # type segmented buttons
+        lay.addWidget(self._field_label("类型"))
+        lay.addSpacing(6)
+        trow = QHBoxLayout()
+        trow.setSpacing(8)
+        self.birthday_btn = QPushButton("生日")
+        self.anniversary_btn = QPushButton("纪念日")
+        for b in (self.birthday_btn, self.anniversary_btn):
+            b.setObjectName("evTypeBtn")
+            b.setCheckable(True)
+            b.setFixedHeight(36)
+            b.setCursor(Qt.PointingHandCursor)
+            trow.addWidget(b, 1)
+        self.birthday_btn.clicked.connect(lambda: self._set_kind("birthday"))
+        self.anniversary_btn.clicked.connect(lambda: self._set_kind("anniversary"))
+        lay.addLayout(trow)
+        lay.addSpacing(10)
+
+        # calendar segmented buttons
+        lay.addWidget(self._field_label("历法 · 每年按哪一天重复"))
+        lay.addSpacing(6)
+        crow = QHBoxLayout()
+        crow.setSpacing(8)
+        self.solar_btn = QPushButton("公历（每年公历同一天）")
+        self.lunar_btn = QPushButton("农历（每年农历同一天）")
+        for b in (self.solar_btn, self.lunar_btn):
+            b.setObjectName("evTypeBtn")
+            b.setCheckable(True)
+            b.setFixedHeight(36)
+            b.setCursor(Qt.PointingHandCursor)
+            crow.addWidget(b, 1)
+        self.solar_btn.clicked.connect(lambda: self._set_calendar("solar"))
+        self.lunar_btn.clicked.connect(lambda: self._set_calendar("lunar"))
+        lay.addLayout(crow)
+        lay.addSpacing(10)
+
+        # wallpaper style (pack)
+        lay.addWidget(self._field_label("壁纸风格"))
+        lay.addSpacing(6)
+        self.pack_btn = QPushButton("")
+        self.pack_btn.setObjectName("evSelectBtn")
+        self.pack_btn.setFixedHeight(38)
+        self.pack_btn.setCursor(Qt.PointingHandCursor)
+        self.pack_btn.setToolTip("到这一天时，从该风格的已安装 Wallpaper Engine 壁纸里挑一张换上")
+        self.pack_btn.clicked.connect(self._open_pack_menu)
+        lay.addWidget(self.pack_btn)
+        self.pack_hint = QLabel("选当天想换上的壁纸风格；没装对应风格时按名称关键词回退。")
+        self.pack_hint.setObjectName("evHint")
+        self.pack_hint.setWordWrap(True)
+        lay.addSpacing(3)
+        lay.addWidget(self.pack_hint)
+        lay.addSpacing(10)
+
+        # name
+        lay.addWidget(self._field_label("名称"))
+        lay.addSpacing(5)
+        self.name_edit = QLineEdit()
+        self.name_edit.setObjectName("setInput")
+        self.name_edit.setFixedHeight(36)
+        self.name_edit.returnPressed.connect(self._on_save)
+        lay.addWidget(self.name_edit)
+        lay.addSpacing(9)
+
+        # since year
+        self.since_title = self._field_label("出生年份（选填）")
+        lay.addWidget(self.since_title)
+        lay.addSpacing(5)
+        self.since_edit = QLineEdit()
+        self.since_edit.setObjectName("setInput")
+        self.since_edit.setFixedHeight(36)
+        self.since_edit.returnPressed.connect(self._on_save)
+        lay.addWidget(self.since_edit)
+        self.since_hint = QLabel("只填年份，例如 2006；留空就不显示年龄 / 周年数。")
+        self.since_hint.setObjectName("evHint")
+        lay.addSpacing(3)
+        lay.addWidget(self.since_hint)
+        lay.addSpacing(9)
+
+        # message
+        lay.addWidget(self._field_label("祝福语（选填）"))
+        lay.addSpacing(5)
+        self.msg_edit = QLineEdit()
+        self.msg_edit.setObjectName("setInput")
+        self.msg_edit.setFixedHeight(36)
+        self.msg_edit.returnPressed.connect(self._on_save)
+        lay.addWidget(self.msg_edit)
+        self.msg_hint = QLabel("留空会自动生成祝福语；可用 {years} 代表周岁或周年数。")
+        self.msg_hint.setObjectName("evHint")
+        lay.addSpacing(3)
+        lay.addWidget(self.msg_hint)
+
+        self.error_lbl = QLabel("")
+        self.error_lbl.setObjectName("evError")
+        self.error_lbl.setVisible(False)
+        lay.addSpacing(5)
+        lay.addWidget(self.error_lbl)
+        lay.addSpacing(12)
+
+        # footer buttons
+        brow = QHBoxLayout()
+        brow.setSpacing(10)
+        brow.addStretch(1)
+        self.cancel_btn = QPushButton("取消")
+        self.cancel_btn.setObjectName("ghostBtn")
+        self.cancel_btn.setFixedSize(92, 38)
+        self.cancel_btn.setCursor(Qt.PointingHandCursor)
+        self.cancel_btn.clicked.connect(self.reject)
+        self.save_btn = QPushButton("保存")
+        self.save_btn.setObjectName("primaryBtn")
+        self.save_btn.setFixedSize(112, 38)
+        self.save_btn.setCursor(Qt.PointingHandCursor)
+        self.save_btn.clicked.connect(self._on_save)
+        brow.addWidget(self.cancel_btn)
+        brow.addWidget(self.save_btn)
+        lay.addLayout(brow)
+
+    @staticmethod
+    def _field_label(text: str) -> QLabel:
+        lbl = QLabel(text)
+        lbl.setObjectName("evField")
+        return lbl
+
+    def _load_values(self) -> None:
+        ev = self.event_data or {}
+        if ev:
+            self.name_edit.setText(str(ev.get("name") or ""))
+            since = ev.get("since")
+            self.since_edit.setText("" if since in (None, "") else str(since))
+            self.msg_edit.setText(str(ev.get("message") or ""))
+        else:
+            self.name_edit.setText("")
+            self.since_edit.setText("")
+            self.msg_edit.setText("")
+        self._sync_ui()
+        self.adjustSize()
+        self.setFixedWidth(452)
+        self.adjustSize()
+        self._center_on_win()
+        QTimer.singleShot(0, self.name_edit.setFocus)
+
+    _PACK_SHORT = [
+        ("anniversary", "纪念日系列（默认）"),
+        ("winter", "冬日系列"),
+        ("spring", "春日系列"),
+        ("summer", "夏日系列"),
+        ("autumn", "秋日系列"),
+        ("christmas", "圣诞系列"),
+        ("festival", "节日系列"),
+        ("festival-cn", "国风节庆"),
+        ("default", "日常留白"),
+    ]
+
+    def _pack_options(self) -> list[tuple[str, str]]:
+        out: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for pid, fallback in self._PACK_SHORT:
+            if pid in self.win.packs:
+                title = fallback if pid == "anniversary" else self.win.packs[pid].title
+                out.append((pid, title))
+                seen.add(pid)
+        for pid, pk in self.win.packs.items():
+            if pid in seen or pid in ("solar-terms", "winter-workshop") or not pk.wallpapers:
+                continue
+            out.append((pid, pk.title))
+        if "anniversary" not in seen and "anniversary" in self.win.packs:
+            out.insert(0, ("anniversary", "纪念日系列（默认）"))
+        return out
+
+    def _pack_title(self, pack_id: str | None = None) -> str:
+        pid = pack_id or self._pack
+        for k, title in self._pack_options():
+            if k == pid:
+                return title
+        pk = self.win.packs.get(pid)
+        return pk.title if pk else "纪念日系列（默认）"
+
+    def _open_pack_menu(self) -> None:
+        menu = styled_menu(self)
+        for pid, title in self._pack_options():
+            label = ("✓ " if pid == self._pack else "　") + title
+            act = menu.addAction(label)
+            act.triggered.connect(lambda _=False, p=pid: self._set_pack(p))
+        menu.exec(self.pack_btn.mapToGlobal(QPoint(0, self.pack_btn.height() + 4)))
+
+    def _set_pack(self, pack_id: str) -> None:
+        if pack_id not in self.win.packs:
+            pack_id = "anniversary"
+        self._pack = pack_id
+        self.error_lbl.setVisible(False)
+        self._sync_ui()
+
+    def _center_on_win(self) -> None:
+        try:
+            geo = self.win.frameGeometry()
+            scr = screen_geo_for(self.win)
+            x = geo.center().x() - self.width() // 2
+            y = geo.center().y() - self.height() // 2
+            x = max(scr.left() + 12, min(x, scr.right() - self.width() - 12))
+            y = max(scr.top() + 12, min(y, scr.bottom() - self.height() - 12))
+            self.move(x, y)
+        except Exception:
+            pass
+
+    def _set_kind(self, kind: str) -> None:
+        self._kind = kind
+        self.error_lbl.setVisible(False)
+        self._sync_ui()
+
+    def _set_calendar(self, cal: str) -> None:
+        self._calendar = cal
+        self.error_lbl.setVisible(False)
+        self._sync_ui()
+
+    def _sync_ui(self) -> None:
+        self.birthday_btn.setChecked(self._kind == "birthday")
+        self.anniversary_btn.setChecked(self._kind == "anniversary")
+        self.solar_btn.setChecked(self._calendar == "solar")
+        self.lunar_btn.setChecked(self._calendar == "lunar")
+        editing = self.event_data is not None
+        label = "生日" if self._kind == "birthday" else "纪念日"
+        self.title.setText(("编辑" if editing else "设为") + label)
+        sub = "给这一天一个名字，每年到这天自动换成纪念日壁纸，并在当天提醒你。"
+        if editing and not self._was_enabled:
+            sub = "这个日子目前处于停用状态；保存后会重新启用，并在当天自动换壁纸。"
+        self.sub.setText(sub)
+        week = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"][self.d.weekday()]
+        lunar_text = self.info.text + ("（闰月）" if self.info.is_leap and "闰" not in self.info.text else "")
+        self.date_main.setText(f"{self.d.year} 年 {self.d.month} 月 {self.d.day} 日 · {week}")
+        if self._calendar == "solar":
+            self.date_sub.setText(f"按公历每年 {self.d.month} 月 {self.d.day} 日重复 · 当天是{lunar_text}")
+        else:
+            self.date_sub.setText(f"按农历 {lunar_text} 每年重复 · 今年是 {self.d.year} 年 {self.d.month} 月 {self.d.day} 日")
+        if self._kind == "birthday":
+            self.name_edit.setPlaceholderText("例如：我的生日 / 妈妈的生日")
+            self.since_title.setText("出生年份（选填）")
+            self.msg_edit.setPlaceholderText("留空自动生成，例如：生日快乐！今天 {years} 岁啦。")
+        else:
+            self.name_edit.setPlaceholderText("例如：在一起纪念日 / 结婚纪念日")
+            self.since_title.setText("开始年份（选填）")
+            self.msg_edit.setPlaceholderText("留空自动生成，例如：今天是「在一起纪念日」{years} 周年。")
+        self.pack_btn.setText(f"{self._pack_title()}　▾")
+
+    def _show_error(self, text: str) -> None:
+        self.error_lbl.setText(text)
+        self.error_lbl.setVisible(True)
+        self.adjustSize()
+
+    def _on_save(self) -> None:
+        if self.result_event is not None:
+            return
+        name = self.name_edit.text().strip() or ("生日" if self._kind == "birthday" else "纪念日")
+        if len(name) > 24:
+            self._show_error("名称最多 24 个字。")
+            return
+        since_txt = self.since_edit.text().strip()
+        since: int | None = None
+        if since_txt:
+            if not re.fullmatch(r"\d{4}", since_txt):
+                self._show_error("起始年份只填 4 位年份，例如 2006；留空也可以。")
+                return
+            since = int(since_txt)
+            max_year = self.d.year if self._calendar == "solar" else self.info.lunar_year
+            if since < 1900 or since > max_year:
+                self._show_error(f"起始年份需在 1900 – {max_year} 之间。")
+                return
+        msg = self.msg_edit.text().strip()
+        if len(msg) > 80:
+            self._show_error("祝福语最多 80 个字。")
+            return
+        if self._calendar == "lunar":
+            month, day, is_leap = self.info.month, self.info.day, self.info.is_leap
+        else:
+            month, day, is_leap = self.d.month, self.d.day, False
+        self.result_event = {
+            "id": self._existing_id or f"evt_{uuid.uuid4().hex[:10]}",
+            "name": name,
+            "kind": self._kind,
+            "calendar": self._calendar,
+            "month": int(month),
+            "day": int(day),
+            "is_leap": bool(is_leap),
+            "since": since,
+            "message": msg,
+            "pack": self._pack if self._pack in self.win.packs else "anniversary",
+            "enabled": True,
+        }
+        self.accept()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._center_on_win()
+
+
+class EventManagerDialog(QDialog):
+    """自定义日子管理：列出全部生日 / 纪念日，支持开关、编辑、删除、新增和跳转到对应日期。"""
+
+    def __init__(self, win: "MainWindow"):
+        super().__init__(win)
+        self.win = win
+        self._next_dates: dict[str, date] = {}
+        self.setWindowTitle("自定义日子管理")
+        self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setModal(True)
+        self.setStyleSheet(self._dialog_qss())
+        self.setFixedWidth(640)
+        self._build()
+        self.refresh()
+
+    def _dialog_qss(self) -> str:
+        c = P()
+        border = c["border"]
+        bcss = f"rgba({border.red()}, {border.green()}, {border.blue()}, {border.alpha()})"
+        return app_qss() + f"""
+        QFrame#eventCard {{ background: {c['qss_dialog_bg']}; border: 1px solid {bcss}; border-radius: 22px; }}
+        QLabel#evKicker {{ color: {c['faint']}; font-size: 10px; font-weight: 700; letter-spacing: 1.6px; }}
+        QLabel#evTitle {{ color: {c['qss_text']}; font-size: 21px; font-weight: 800; }}
+        QLabel#evSub {{ color: {c['qss_muted']}; font-size: 11.5px; font-weight: 600; }}
+        QFrame#evtRow {{ background: {c['btn_bg']}; border: 1px solid {c['btn_border']}; border-radius: 16px; }}
+        QFrame#evtRow[off="true"] {{ background: {c['disabled_bg']}; border-color: {c['disabled_border']}; }}
+        QLabel#evtName {{ color: {c['qss_text']}; font-size: 13.5px; font-weight: 800; }}
+        QLabel#evtName[off="true"] {{ color: {c['qss_muted']}; }}
+        QLabel#evtMeta {{ color: {c['qss_muted']}; font-size: 11px; font-weight: 600; }}
+        QLabel#evtWhen {{ color: {c['qss_muted']}; font-size: 11px; font-weight: 600; }}
+        QLabel#evtNext {{ color: {c['accent']}; font-size: 11px; font-weight: 700; }}
+        QLabel#evtOff {{ color: {c['warn']}; font-size: 10px; font-weight: 700; background: transparent; }}
+        QLabel#evtEmpty {{ color: {c['qss_muted']}; font-size: 12.5px; font-weight: 600; }}
+        QPushButton#evCloseBtn {{ color: {c['qss_muted']}; background: transparent; border: 0; border-radius: 14px; font-size: 17px; font-weight: 700; padding: 0; }}
+        QPushButton#evCloseBtn:hover {{ color: {c['qss_text']}; background: {c['btn_bg']}; }}
+        QPushButton#evMiniBtn {{ color: {c['qss_text']}; background: {c['btn_bg']}; border: 1px solid {c['btn_border']}; border-radius: 11px; padding: 0 9px; font-size: 11px; font-weight: 700; }}
+        QPushButton#evMiniBtn:hover {{ background: {c['btn_hover']}; }}
+        QPushButton#evMiniDanger {{ color: {c['danger']}; background: transparent; border: 1px solid {c['btn_border']}; border-radius: 11px; padding: 0 9px; font-size: 11px; font-weight: 700; }}
+        QPushButton#evMiniDanger:hover {{ background: {c['btn_hover']}; }}
+        QFrame#evDivider {{ background: rgba({border.red()}, {border.green()}, {border.blue()}, 60); border: 0; }}
+        """
+    def _build(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        self.card = QFrame()
+        self.card.setObjectName("eventCard")
+        outer.addWidget(self.card)
+        lay = QVBoxLayout(self.card)
+        lay.setContentsMargins(24, 18, 24, 18)
+        lay.setSpacing(10)
+
+        head = QHBoxLayout()
+        head.setSpacing(10)
+        left = QVBoxLayout()
+        left.setSpacing(3)
+        kicker = QLabel("CUSTOM DAYS · 自定义日子")
+        kicker.setObjectName("evKicker")
+        title = QLabel("管理自定义日子")
+        title.setObjectName("evTitle")
+        left.addWidget(kicker)
+        left.addWidget(title)
+        head.addLayout(left, 1)
+        self.close_btn = QPushButton("×")
+        self.close_btn.setObjectName("evCloseBtn")
+        self.close_btn.setFixedSize(30, 30)
+        self.close_btn.setCursor(Qt.PointingHandCursor)
+        self.close_btn.clicked.connect(self.reject)
+        head.addWidget(self.close_btn, 0, Qt.AlignTop)
+        lay.addLayout(head)
+
+        self.sub_lbl = QLabel("")
+        self.sub_lbl.setObjectName("evSub")
+        self.sub_lbl.setWordWrap(True)
+        lay.addWidget(self.sub_lbl)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.scroll.setFrameShape(QFrame.NoFrame)
+        self.host = QWidget()
+        self.host.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.rows_lay = QVBoxLayout(self.host)
+        self.rows_lay.setContentsMargins(0, 2, 4, 2)
+        self.rows_lay.setSpacing(8)
+        self.scroll.setWidget(self.host)
+        style_transparent_scroll(self.scroll, self.host)
+        lay.addWidget(self.scroll)
+
+        line = QFrame()
+        line.setObjectName("evDivider")
+        line.setFixedHeight(1)
+        lay.addWidget(line)
+
+        foot = QHBoxLayout()
+        foot.setSpacing(8)
+        self.add_birthday_btn = QPushButton("＋ 生日")
+        self.add_anniversary_btn = QPushButton("＋ 纪念日")
+        for b in (self.add_birthday_btn, self.add_anniversary_btn):
+            b.setObjectName("ghostBtn")
+            b.setFixedHeight(34)
+            b.setCursor(Qt.PointingHandCursor)
+            foot.addWidget(b)
+        self.add_birthday_btn.clicked.connect(lambda: self._add_event("birthday"))
+        self.add_anniversary_btn.clicked.connect(lambda: self._add_event("anniversary"))
+        foot.addStretch(1)
+        self.done_btn = QPushButton("完成")
+        self.done_btn.setObjectName("primaryBtn")
+        self.done_btn.setFixedSize(92, 34)
+        self.done_btn.setCursor(Qt.PointingHandCursor)
+        self.done_btn.clicked.connect(self.accept)
+        foot.addWidget(self.done_btn)
+        lay.addLayout(foot)
+
+    def refresh(self) -> None:
+        while self.rows_lay.count():
+            item = self.rows_lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        events = sorted(
+            list(self.win.custom_events),
+            key=lambda e: (int(e.get("month", 0)), int(e.get("day", 0)), str(e.get("name") or "")),
+        )
+        self._next_dates = self.win.custom_event_next_dates(events)
+        enabled_count = sum(1 for e in events if e.get("enabled", True))
+        self.sub_lbl.setText(
+            f"共 {len(events)} 个自定义日子，已启用 {enabled_count} 个；开关会立即重算年度排期，点「跳转」回到年度日历对应日期。"
+            if events else
+            "还没有自定义日子。点下方按钮新增，或在年度日历里右键任意日期添加。"
+        )
+        if not events:
+            empty = QLabel("暂时没有生日或纪念日。")
+            empty.setObjectName("evtEmpty")
+            empty.setAlignment(Qt.AlignCenter)
+            empty.setMinimumHeight(120)
+            self.rows_lay.addWidget(empty)
+        else:
+            for ev in events:
+                self.rows_lay.addWidget(self._make_row(ev))
+        self.rows_lay.addStretch(1)
+        n = len(events)
+        self.scroll.setFixedHeight(min(470, max(118, n * 80 + max(0, n - 1) * 8 + 4)))
+        self.adjustSize()
+        self._center_on_win()
+
+    def _center_on_win(self) -> None:
+        try:
+            geo = self.win.frameGeometry()
+            scr = screen_geo_for_rect(self.win.geometry(), self.win)
+            x = geo.center().x() - self.width() // 2
+            y = geo.center().y() - self.height() // 2
+            x = max(scr.left() + 12, min(x, scr.right() - self.width() - 12))
+            y = max(scr.top() + 12, min(y, scr.bottom() - self.height() - 12))
+            self.move(x, y)
+        except Exception:
+            pass
+
+    def _make_row(self, ev: dict) -> QWidget:
+        c = P()
+        enabled = bool(ev.get("enabled", True))
+        eid = str(ev.get("id") or "")
+        row = QFrame()
+        row.setObjectName("evtRow")
+        row.setProperty("off", "true" if not enabled else "false")
+        rl = QHBoxLayout(row)
+        rl.setContentsMargins(12, 10, 10, 10)
+        rl.setSpacing(10)
+
+        kind = "birthday" if ev.get("kind") == "birthday" else "anniversary"
+        badge = QLabel("生" if kind == "birthday" else "纪")
+        badge.setFixedSize(36, 36)
+        badge.setAlignment(Qt.AlignCenter)
+        accent = QColor(c["accent"]) if isinstance(c["accent"], str) else QColor(c["accent"])
+        if not isinstance(c["accent"], str):
+            accent = c["accent"]
+        badge_col = accent if enabled else QColor(c["muted"])
+        badge.setStyleSheet(
+            f"background: rgba({badge_col.red()}, {badge_col.green()}, {badge_col.blue()}, {44 if enabled else 22});"
+            f"color: {c['qss_text'] if enabled else c['qss_muted']}; border-radius: 18px; font-size: 13px; font-weight: 800;"
+        )
+        rl.addWidget(badge, 0, Qt.AlignTop)
+
+        mid = QVBoxLayout()
+        mid.setSpacing(2)
+        top = QHBoxLayout()
+        top.setSpacing(6)
+        name = QLabel(str(ev.get("name") or "自定义日子"))
+        name.setObjectName("evtName")
+        name.setProperty("off", "true" if not enabled else "false")
+        top.addWidget(name)
+        meta = QLabel("生日" if kind == "birthday" else "纪念日")
+        meta.setObjectName("evtMeta")
+        top.addWidget(meta)
+        if not enabled:
+            off = QLabel("已停用")
+            off.setObjectName("evtOff")
+            top.addWidget(off)
+        top.addStretch(1)
+        mid.addLayout(top)
+
+        when = QLabel(self.win.custom_event_when_text(ev))
+        when.setObjectName("evtWhen")
+        mid.addWidget(when)
+
+        occ = self._next_dates.get(eid)
+        if occ is not None:
+            delta = (occ - date.today()).days
+            rel = "今天" if delta == 0 else ("明天" if delta == 1 else f"还有 {delta} 天")
+            info = get_lunar_info(occ)
+            extra = f" · {info.text}" if ev.get("calendar") == "lunar" else ""
+            next_txt = f"下一次：{occ.year} 年 {occ.month} 月 {occ.day} 日（{rel}）{extra}"
+        else:
+            next_txt = "未来一年没有匹配到日期"
+        nxt = QLabel(next_txt)
+        nxt.setObjectName("evtNext")
+        mid.addWidget(nxt)
+        rl.addLayout(mid, 1)
+
+        right = QVBoxLayout()
+        right.setSpacing(7)
+        toggle_row = QHBoxLayout()
+        toggle_row.addStretch(1)
+        sw = ToggleSwitch()
+        sw.setToolTip("启用或停用这个自定义日子")
+        sw.set_checked_quiet(enabled)
+        sw.toggled.connect(lambda checked, x=eid: self._toggle_event(x, checked))
+        toggle_row.addWidget(sw)
+        right.addLayout(toggle_row)
+
+        btns = QHBoxLayout()
+        btns.setSpacing(5)
+        edit_btn = QPushButton("编辑")
+        jump_btn = QPushButton("跳转")
+        del_btn = QPushButton("删除")
+        for b in (edit_btn, jump_btn):
+            b.setObjectName("evMiniBtn")
+            b.setFixedHeight(24)
+            b.setCursor(Qt.PointingHandCursor)
+        del_btn.setObjectName("evMiniDanger")
+        del_btn.setFixedHeight(24)
+        del_btn.setCursor(Qt.PointingHandCursor)
+        edit_btn.clicked.connect(lambda _=False, e=dict(ev): self._edit_event(e))
+        jump_btn.clicked.connect(lambda _=False, e=dict(ev): self._jump_event(e))
+        del_btn.clicked.connect(lambda _=False, e=dict(ev): self._delete_event(e))
+        btns.addWidget(edit_btn)
+        btns.addWidget(jump_btn)
+        btns.addWidget(del_btn)
+        right.addLayout(btns)
+        rl.addLayout(right, 0)
+        return row
+
+    def _toggle_event(self, event_id: str, checked: bool) -> None:
+        ev = next((e for e in self.win.custom_events if str(e.get("id")) == event_id), None)
+        if ev is None:
+            return
+        self.win.set_custom_event_enabled(event_id, bool(checked))
+        self.win.show_toast(
+            f"已{'启用' if checked else '停用'}「{ev.get('name', '自定义日子')}」，排期已更新",
+            2200,
+        )
+        QTimer.singleShot(0, self.refresh)
+
+    def _add_event(self, kind: str) -> None:
+        d = date.today()
+        dlg = EventDialog(self.win, d, None, kind)
+        if dlg.exec() == QDialog.Accepted and dlg.result_event is not None:
+            saved = dlg.result_event
+            occ = self.win.custom_event_next_dates([saved], start=d).get(str(saved.get("id")))
+            self.win.upsert_custom_event(saved, select_date=occ or d)
+            self.win.show_toast(f"已新增「{saved.get('name')}」，每年自动换壁纸并提醒", 3200)
+            QTimer.singleShot(0, self.refresh)
+
+    def _edit_event(self, ev: dict) -> None:
+        occ = self._next_dates.get(str(ev.get("id")))
+        if occ is None:
+            if ev.get("calendar") == "lunar":
+                occ = date.today()
+            else:
+                try:
+                    occ = date(date.today().year, int(ev.get("month", 1)), int(ev.get("day", 1)))
+                except Exception:
+                    occ = date.today()
+        dlg = EventDialog(self.win, occ, ev, str(ev.get("kind") or "birthday"))
+        if dlg.exec() == QDialog.Accepted and dlg.result_event is not None:
+            saved = dlg.result_event
+            self.win.upsert_custom_event(saved, select_date=occ)
+            self.win.show_toast(f"已更新「{saved.get('name')}」", 2400)
+            QTimer.singleShot(0, self.refresh)
+
+    def _delete_event(self, ev: dict) -> None:
+        eid = str(ev.get("id") or "")
+        box = QMessageBox(self.win)
+        box.setWindowTitle("壁纸日历")
+        box.setIcon(QMessageBox.Question)
+        box.setText(f"删除「{ev.get('name', '自定义日子')}」？")
+        box.setInformativeText("删除后，这一天会恢复普通的季节 / 节日壁纸安排。")
+        yes = box.addButton("删除", QMessageBox.DestructiveRole)
+        no = box.addButton("取消", QMessageBox.RejectRole)
+        box.setDefaultButton(no)
+        box.exec()
+        if box.clickedButton() is yes:
+            self.win.delete_custom_event(eid)
+            self.win.show_toast(f"已删除「{ev.get('name', '自定义日子')}」，这一天恢复普通排期", 2600)
+            QTimer.singleShot(0, self.refresh)
+
+    def _jump_event(self, ev: dict) -> None:
+        eid = str(ev.get("id") or "")
+        d = self._next_dates.get(eid)
+        if d is None:
+            self.win.show_toast("未来一年没有找到这个日子的日期", 2400)
+            return
+        self.accept()
+        QTimer.singleShot(0, lambda dt=d: self.win.open_year_date(dt))
+
+
 class MonthCard(QWidget):
-    def __init__(self, year: int, month: int, day_map: dict[date, DayPlan], packs: dict[str, Pack]):
+    def __init__(self, year: int, month: int, day_map: dict[date, DayPlan], packs: dict[str, Pack], multi_counts: dict[date, int] | None = None):
         super().__init__()
         self.year = year
         self.month = month
         self.day_map = day_map
         self.packs = packs
+        self.multi_counts = multi_counts or {}
         self.selected_date: date | None = None
         self.hover_date: date | None = None
         self.on_day_clicked = None
+        self.on_day_context = None
         self._cells: list[tuple[date, QRectF]] = []
         self.setFixedHeight(198)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
@@ -2686,6 +4094,25 @@ class MonthCard(QWidget):
                 event.accept()
                 return
         super().mousePressEvent(event)
+
+    def contextMenuEvent(self, event) -> None:
+        """右键日期：弹出「设为生日 / 纪念日」或编辑已有自定义日子。"""
+        # QContextMenuEvent 在 Qt6 里只有 pos()：本地坐标；不是 QMouseEvent 的 position()
+        try:
+            local = QPointF(event.pos())
+        except Exception:
+            local = QPointF(event.position())
+        d = self._cell_at(local)
+        if d is not None and callable(self.on_day_context):
+            self.update()
+            try:
+                gpos = event.globalPos()
+            except Exception:
+                gpos = QCursor.pos()
+            self.on_day_context(d, gpos)
+            event.accept()
+            return
+        super().contextMenuEvent(event)
 
     def paintEvent(self, event) -> None:
         p = QPainter(self)
@@ -2769,14 +4196,30 @@ class MonthCard(QWidget):
                 hv = QColor(255, 255, 255, 20) if THEME["mode"] == "dark" else QColor(10, 30, 60, 18)
                 p.setBrush(hv)
                 p.drawRoundedRect(cell, 6, 6)
+            cnt = int(self.multi_counts.get(cur, 0))
+            shift = 5.0 if cnt > 1 else 0.0
             p.setPen(QColor(pal["text"] if special or cur == today or cur == self.selected_date else pal["muted"]))
             p.setFont(font(10, weight=700 if (special or cur == today or cur == self.selected_date) else 600))
-            p.drawText(cell.adjusted(0, -1, 0, -1), Qt.AlignCenter, str(d))
+            p.drawText(cell.adjusted(-shift, -1, -shift, -1), Qt.AlignCenter, str(d))
+            if cnt > 1:
+                # 同日多个自定义日子：右上角显示数量小徽标（日期数字略左移避免重叠）
+                bw = 12.5 if cnt < 10 else 16.0
+                bh = 10.5
+                br = QRectF(cell.right() - bw - 1.5, cell.top() + 1.8, bw, bh)
+                bcol = QColor(accent)
+                if THEME["mode"] == "light":
+                    bcol = bcol.darker(112)
+                p.setPen(Qt.NoPen)
+                p.setBrush(bcol)
+                p.drawRoundedRect(br, 5.0, 5.0)
+                p.setPen(QColor("#FFFFFF"))
+                p.setFont(font(7, weight=800))
+                p.drawText(br, Qt.AlignCenter, str(cnt))
         p.end()
 
 
 class YearPage(QWidget):
-    YEAR = 2027
+    YEAR = date.today().year
 
     def __init__(self, win: "MainWindow"):
         super().__init__()
@@ -2784,6 +4227,7 @@ class YearPage(QWidget):
         self.win = win
         self.cards: list[MonthCard] = []
         self.day_map: dict[date, DayPlan] = {}
+        self.multi_counts: dict[date, int] = {}
         self.selected_date: date = date(self.YEAR, 1, 1)
         self._cols = 0
         self._built = False
@@ -2810,11 +4254,12 @@ class YearPage(QWidget):
         hl = QVBoxLayout(self.header_w)
         hl.setContentsMargins(0, 0, 0, 4)
         hl.setSpacing(2)
-        k = QLabel("YEAR IN PICTURES · 2027")
+        k = QLabel(f"YEAR IN PICTURES · {self.YEAR}")
+        self.kicker_lbl = k
         k.setProperty("role", "kicker")
         t = QLabel("年度日历：一整年的换壁纸计划")
         t.setProperty("role", "pageTitle")
-        sub = QLabel("点任意日期查看那天换什么壁纸；彩色日期是节日、节气或纪念日，小圆点颜色对应壁纸包。")
+        sub = QLabel("点任意日期查看那天换什么壁纸；右键日期可设为生日或纪念日；彩色日期是节日、节气或自定义日子，小圆点颜色对应壁纸包。")
         sub.setProperty("role", "muted")
         sub.setStyleSheet("font-size: 12.5px; font-weight: 600;")
         hl.addWidget(k)
@@ -2842,6 +4287,12 @@ class YearPage(QWidget):
         mid.addWidget(self.det_title)
         mid.addWidget(self.det_sub)
         dl.addLayout(mid, 1)
+        self.manage_btn = QPushButton("自定义日子")
+        self.manage_btn.setObjectName("ghostBtn")
+        self.manage_btn.setFixedHeight(32)
+        self.manage_btn.setCursor(Qt.PointingHandCursor)
+        self.manage_btn.setToolTip("查看和管理全部生日 / 纪念日：开关、编辑、删除、跳转日期")
+        self.manage_btn.clicked.connect(self.win.open_event_manager)
         self.look_btn = QPushButton("在排期中查看")
         self.look_btn.setObjectName("ghostBtn")
         self.look_btn.setFixedHeight(32)
@@ -2852,6 +4303,7 @@ class YearPage(QWidget):
         self.apply_btn.setFixedHeight(32)
         self.apply_btn.setCursor(Qt.PointingHandCursor)
         self.apply_btn.clicked.connect(self._apply_selected)
+        dl.addWidget(self.manage_btn)
         dl.addWidget(self.look_btn)
         dl.addWidget(self.apply_btn)
 
@@ -2860,7 +4312,8 @@ class YearPage(QWidget):
         except Exception:
             pass
 
-    def rebuild(self) -> None:
+    def rebuild(self, preserve_scroll: bool = False) -> None:
+        scroll_val = self.scroll.verticalScrollBar().value() if preserve_scroll else 0
         for card in self.cards:
             self.grid.removeWidget(card)
             card.deleteLater()
@@ -2871,15 +4324,105 @@ class YearPage(QWidget):
         except Exception:
             return
         self.day_map = {p.date: p for p in plans}
+        # 统计同一天启用的自定义日子数量：月历右上角用数字徽标提示同日多事件
+        self.multi_counts = {}
+        enabled_evs = [e for e in self.win.custom_events if e.get("enabled", True)]
+        if len(enabled_evs) >= 2:
+            base = date(year, 1, 1)
+            total_days = (date(year + 1, 1, 1) - base).days
+            lunar_evs = [e for e in enabled_evs if e.get("calendar") == "lunar"]
+            solar_map: dict[tuple[int, int], int] = {}
+            for e in enabled_evs:
+                if e.get("calendar") != "lunar":
+                    k = (int(e.get("month", 0)), int(e.get("day", 0)))
+                    solar_map[k] = solar_map.get(k, 0) + 1
+            for i in range(total_days):
+                d = base + timedelta(days=i)
+                cnt = solar_map.get((d.month, d.day), 0)
+                if lunar_evs:
+                    info = get_lunar_info(d)
+                    cnt += sum(
+                        1 for e in lunar_evs
+                        if int(e.get("month", 0)) == info.month
+                        and int(e.get("day", 0)) == info.day
+                        and bool(e.get("is_leap", False)) == info.is_leap
+                    )
+                if cnt > 1:
+                    self.multi_counts[d] = cnt
+        n_ev = len(self.win.custom_events)
+        self.manage_btn.setText(f"自定义日子 · {n_ev}" if n_ev else "自定义日子")
         for m in range(1, 13):
-            card = MonthCard(year, m, self.day_map, self.win.packs)
+            card = MonthCard(year, m, self.day_map, self.win.packs, self.multi_counts)
             card.on_day_clicked = self.select_date
+            card.on_day_context = self._show_day_context_menu
             card.selected_date = self.selected_date
             self.cards.append(card)
         self._built = True
         self._reflow(force=True)
         self.refresh_detail()
-        self.scroll.verticalScrollBar().setValue(0)
+        if preserve_scroll and scroll_val > 0:
+            QTimer.singleShot(0, lambda v=scroll_val: self.scroll.verticalScrollBar().setValue(v))
+        else:
+            self.scroll.verticalScrollBar().setValue(0)
+
+    def _show_day_context_menu(self, d: date, global_pos: QPoint) -> None:
+        """年度日历里右键某一天：添加 / 编辑 / 删除生日与纪念日。"""
+        self.select_date(d)
+        events = self.win.events_on_date(d)
+        menu = styled_menu(self)
+        week = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"][d.weekday()]
+        head = menu.addAction(f"{d.year} 年 {d.month} 月 {d.day} 日 · {week}")
+        head.setEnabled(False)
+        if events:
+            menu.addSeparator()
+            for ev in events:
+                ev_id = str(ev.get("id") or "")
+                suffix = "" if ev.get("enabled", True) else "（未启用）"
+                act_edit = menu.addAction(f"编辑「{ev.get('name', '自定义日子')}」{suffix}…")
+                act_edit.triggered.connect(lambda _=False, e=dict(ev): self._edit_event(d, e))
+                act_del = menu.addAction(f"删除「{ev.get('name', '自定义日子')}」")
+                act_del.triggered.connect(lambda _=False, eid=ev_id: self._delete_event(d, eid))
+        menu.addSeparator()
+        act_birthday = menu.addAction("设为生日…")
+        act_birthday.triggered.connect(lambda: self._add_event(d, "birthday"))
+        act_anniv = menu.addAction("设为纪念日…")
+        act_anniv.triggered.connect(lambda: self._add_event(d, "anniversary"))
+        menu.addSeparator()
+        act_manage = menu.addAction("管理全部自定义日子…")
+        act_manage.triggered.connect(self.win.open_event_manager)
+        menu.popup(global_pos)
+
+    def _add_event(self, d: date, kind: str) -> None:
+        self._open_event_dialog(d, None, kind)
+
+    def _edit_event(self, d: date, ev: dict) -> None:
+        self._open_event_dialog(d, ev, str(ev.get("kind") or "birthday"))
+
+    def _open_event_dialog(self, d: date, ev: dict | None, kind: str) -> None:
+        dlg = EventDialog(self.win, d, ev, kind)
+        if dlg.exec() == QDialog.Accepted and dlg.result_event is not None:
+            saved = dlg.result_event
+            self.win.upsert_custom_event(saved, select_date=d)
+            when = "每年农历同一天" if saved.get("calendar") == "lunar" else f"每年 {int(saved['month'])} 月 {int(saved['day'])} 日"
+            label = "生日" if saved.get("kind") == "birthday" else "纪念日"
+            self.win.show_toast(f"已设为{label}「{saved.get('name')}」· {when}自动换壁纸", 3600)
+
+    def _delete_event(self, d: date, event_id: str) -> None:
+        ev = next((e for e in self.win.custom_events if str(e.get("id")) == event_id), None)
+        if ev is None:
+            return
+        box = QMessageBox(self.win)
+        box.setWindowTitle("壁纸日历")
+        box.setIcon(QMessageBox.Question)
+        box.setText(f"删除「{ev.get('name', '自定义日子')}」？")
+        box.setInformativeText("删除后，这一天会恢复普通的季节 / 节日壁纸安排。")
+        yes = box.addButton("删除", QMessageBox.DestructiveRole)
+        no = box.addButton("取消", QMessageBox.RejectRole)
+        box.setDefaultButton(no)
+        box.exec()
+        if box.clickedButton() is yes:
+            self.win.delete_custom_event(event_id, select_date=d)
+            self.win.show_toast(f"已删除「{ev.get('name', '自定义日子')}」，这一天恢复普通排期", 3200)
 
     def _calc_cols(self) -> int:
         w = max(360, self.width())
@@ -2940,27 +4483,47 @@ class YearPage(QWidget):
         pack = self.win.packs.get(plan.pack)
         theme = pack.title if pack else plan.pack
         kind = "特殊日" if plan.is_special else ("今日专属" if plan.trigger == "daily" else "年度轮换")
+        events = self.win.events_on_date(d)
+        active_events = [e for e in events if e.get("enabled", True)]
+        plan_label = plan.label
+        if len(active_events) >= 2:
+            plan_label = " + ".join(str(e.get("name") or "自定义日子") for e in active_events)
+            kind = f"自定义日子 · 同日 {len(active_events)} 个"
         match = self.win.pick_wallpaper_for_plan(plan)
         if match:
             self.apply_btn.setEnabled(True)
             self.apply_btn.setText("设为桌面壁纸")
-            self.det_title.setText(f"{plan.label}　→　{match.title}　·　{kind}")
+            self.det_title.setText(f"{plan_label}　→　{match.title}　·　{kind}")
         else:
             self.apply_btn.setEnabled(False)
             self.apply_btn.setText("暂无匹配 WE 壁纸")
-            self.det_title.setText(f"{plan.label}　→　{theme}　·　还没装匹配的 Wallpaper Engine 壁纸")
+            self.det_title.setText(f"{plan_label}　→　{theme}　·　还没装匹配的 Wallpaper Engine 壁纸")
         parts = []
+        if events:
+            ev_bits = []
+            for ev in events:
+                ktxt = "生日" if ev.get("kind") == "birthday" else "纪念日"
+                etxt = f"{ktxt}·{ev.get('name', '自定义日子')}"
+                if ev.get("enabled", True):
+                    etxt += f"（{self.win.custom_event_message(ev, d)}）"
+                else:
+                    etxt += "（未启用）"
+                ev_bits.append(etxt)
+            if len(events) > 1:
+                parts.append(f"同日 {len(events)} 个自定义日子：" + " ｜ ".join(ev_bits))
+            else:
+                parts.append(ev_bits[0])
         if plan.lunar_text:
             parts.append(plan.lunar_text)
         if plan.term:
             parts.append(plan.term)
-        if plan.message:
+        if plan.message and not events:
             parts.append(plan.message)
         if match:
             parts.append(f"当天将让 Wallpaper Engine 应用「{match.title}」")
         elif plan.pack in VALID_CATS:
             parts.append(f"去壁纸库挑一张「{theme}」工坊壁纸并订阅安装后再试")
-        self.det_sub.setText(" · ".join(parts) if parts else "按年度轮换自动换壁纸")
+        self.det_sub.setText("\n".join(parts) if parts else "按年度轮换自动换壁纸")
 
     def _apply_selected(self) -> None:
         plan = self.day_map.get(self.selected_date)
@@ -2971,6 +4534,29 @@ class YearPage(QWidget):
             self.win.show_toast("这天还没有已安装且匹配主题的 Wallpaper Engine 壁纸，去壁纸库挑一张并订阅后再试", 5200)
             return
         self.win.apply_wallpaper_item(match.id)
+
+    def goto_date(self, d: date) -> None:
+        """跳到指定日期：切换年份（如需要）、重建日历、选中并滚动到对应月卡。"""
+        if d.year != self.YEAR:
+            self.YEAR = d.year
+            try:
+                self.kicker_lbl.setText(f"YEAR IN PICTURES · {self.YEAR}")
+            except Exception:
+                pass
+            self.selected_date = d
+            self.rebuild(preserve_scroll=False)
+        else:
+            self.select_date(d)
+        card = next((c for c in self.cards if c.year == d.year and c.month == d.month), None)
+        if card is None:
+            return
+        def _scroll():
+            try:
+                self.scroll.ensureWidgetVisible(card, 0, 18)
+            except Exception:
+                pass
+        QTimer.singleShot(0, _scroll)
+        QTimer.singleShot(60, _scroll)
 
     def _goto_schedule(self) -> None:
         d = self.selected_date
@@ -3180,54 +4766,6 @@ class MiniView(QWidget):
 # ============================ 顶栏 / 预览 / 主窗口 ============================
 
 
-class EggDialog(QDialog):
-    def __init__(self, parent: QWidget | None = None):
-        super().__init__(parent)
-        self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
-        self.setAttribute(Qt.WA_TranslucentBackground, True)
-        self.setModal(True)
-        self.setStyleSheet(app_qss())
-        self.resize(380, 190)
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(26, 24, 26, 20)
-        lay.setSpacing(10)
-        title = QLabel("要...坏掉惹`(*>﹏<*)′")
-        title.setAlignment(Qt.AlignCenter)
-        title.setStyleSheet(f"font-size: 18px; font-weight: 700; color: {P()['qss_text']};")
-        sub = QLabel("连续缩小 / 放大 10 次达成 · 歇一会儿再继续折腾壁纸吧")
-        sub.setAlignment(Qt.AlignCenter)
-        sub.setWordWrap(True)
-        sub.setProperty("role", "muted")
-        sub.setStyleSheet("font-size: 12px; font-weight: 600;")
-        btn = QPushButton("好嘛")
-        btn.setFixedSize(120, 32)
-        btn.setStyleSheet(pill_style(True))
-        btn.setCursor(Qt.PointingHandCursor)
-        btn.clicked.connect(self.accept)
-        lay.addStretch(1)
-        lay.addWidget(title)
-        lay.addWidget(sub)
-        lay.addSpacing(4)
-        lay.addWidget(btn, 0, Qt.AlignHCenter)
-        lay.addStretch(1)
-
-    def paintEvent(self, event) -> None:
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
-        rect = QRectF(self.rect()).adjusted(0.6, 0.6, -0.6, -0.6)
-        path = QPainterPath()
-        path.addRoundedRect(rect, 24, 24)
-        pal = P()
-        grad = QLinearGradient(0, 0, 0, self.height())
-        grad.setColorAt(0, QColor(pal["window1"]))
-        grad.setColorAt(1, QColor(pal["window2"]))
-        p.fillPath(path, grad)
-        pen = QPen(pal["border"])
-        pen.setWidthF(1.1)
-        p.setPen(pen)
-        p.drawPath(path)
-
-
 class SnapshotLayer(QWidget):
     """轻量快照层：动画期间只画一张缓存图，不重排页面里的几百个控件。"""
 
@@ -3424,34 +4962,38 @@ class TabButton(QPushButton):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
         pal = P()
+        rf = RF()
+        dark = THEME["mode"] == "dark"
         r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         rad = r.height() / 2.0
         path = QPainterPath()
         path.addRoundedRect(r, rad, rad)
         if self.isChecked():
+            # 扁平端是实色胶囊（深色略亮实面 / 浅色纯白），液态端是半透明玻璃渐变
+            flat_c = pal["flat_hover"] if dark else pal["flat"]
             grad = QLinearGradient(0, r.top(), 0, r.bottom())
-            grad.setColorAt(0.0, pal["tab_active_from"])
-            grad.setColorAt(1.0, pal["tab_active_to"])
+            grad.setColorAt(0.0, _mix_color(flat_c, pal["tab_active_from"], rf))
+            grad.setColorAt(1.0, _mix_color(flat_c, pal["tab_active_to"], rf))
             p.fillPath(path, grad)
-            pen = QPen(pal["tab_active_border_c"])
+            pen = QPen(_mix_color(QColor(pal["flat_border"]), QColor(pal["tab_active_border_c"]), rf))
             pen.setWidthF(1.0)
             p.setPen(pen)
             p.setBrush(Qt.NoBrush)
             p.drawPath(path)
-            # 选中胶囊的玻璃厚度：顶部镜面亮边 + 底部内反射
-            dark = THEME["mode"] == "dark"
-            p.setPen(QPen(QColor(255, 255, 255, 64 if dark else 170), 0.8))
-            p.drawLine(QPointF(r.left() + rad * 0.9, r.top() + 1.0), QPointF(r.right() - rad * 0.9, r.top() + 1.0))
-            refl = QLinearGradient(0, r.bottom() - 5, 0, r.bottom() - 1)
-            refl.setColorAt(0.0, QColor(255, 255, 255, 0))
-            refl.setColorAt(1.0, QColor(255, 255, 255, 14 if dark else 60))
-            p.save()
-            p.setClipPath(path)
-            p.fillRect(QRectF(r.left(), r.bottom() - 5, r.width(), 4), refl)
-            p.restore()
+            # 选中胶囊的玻璃厚度：顶部镜面亮边 + 底部内反射，只随液态强度出现
+            if rf > 0.003:
+                p.setPen(QPen(QColor(255, 255, 255, int((64 if dark else 170) * rf)), 0.8))
+                p.drawLine(QPointF(r.left() + rad * 0.9, r.top() + 1.0), QPointF(r.right() - rad * 0.9, r.top() + 1.0))
+                refl = QLinearGradient(0, r.bottom() - 5, 0, r.bottom() - 1)
+                refl.setColorAt(0.0, QColor(255, 255, 255, 0))
+                refl.setColorAt(1.0, QColor(255, 255, 255, int((14 if dark else 60) * rf)))
+                p.save()
+                p.setClipPath(path)
+                p.fillRect(QRectF(r.left(), r.bottom() - 5, r.width(), 4), refl)
+                p.restore()
             fg = QColor(pal["tab_active_fg_c"])
         elif self._hover:
-            p.fillPath(path, QColor(pal["tab_hover_c"]))
+            p.fillPath(path, _mix_color(QColor(pal["flat_hover"]), QColor(pal["tab_hover_c"]), rf))
             fg = QColor(pal["tab_hover_fg_c"])
         else:
             fg = QColor(pal["tab_idle_fg"])
@@ -3548,22 +5090,26 @@ class SearchBox(QFrame):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
         c = P()
+        rf = RF()
         rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         r = rect.height() / 2.0
         path = QPainterPath()
         path.addRoundedRect(rect, r, r)
-        p.fillPath(path, QColor(c["chip_bg"]))
-        # 胶囊上半部极淡漫反射，与顶栏玻璃材质一致
+        # 扁平端为实色胶囊，液态端保持半透明芯片色
+        p.fillPath(path, _mix_color(QColor(c["flat"]), QColor(c["chip_bg"]), rf))
+        # 胶囊上半部极淡漫反射，与顶栏玻璃材质一致；扁平时完全没有
         dark = THEME["mode"] == "dark"
-        p.save()
-        p.setClipPath(path)
-        sheen = QLinearGradient(0, rect.top(), 0, rect.top() + rect.height() * 0.6)
-        sheen.setColorAt(0.0, QColor(255, 255, 255, 14 if dark else 64))
-        sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
-        p.fillRect(QRectF(rect.left(), rect.top(), rect.width(), rect.height() * 0.6), sheen)
-        p.restore()
+        sheen_a = int((14 if dark else 64) * rf)
+        if sheen_a > 0:
+            p.save()
+            p.setClipPath(path)
+            sheen = QLinearGradient(0, rect.top(), 0, rect.top() + rect.height() * 0.6)
+            sheen.setColorAt(0.0, QColor(255, 255, 255, sheen_a))
+            sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
+            p.fillRect(QRectF(rect.left(), rect.top(), rect.width(), rect.height() * 0.6), sheen)
+            p.restore()
         active = self._expanded or self.edit.hasFocus()
-        border = QColor(c["accent"]) if active else QColor(c["chip_border"])
+        border = QColor(c["accent"]) if active else _mix_color(QColor(c["flat_border"]), QColor(c["chip_border"]), rf)
         if active:
             border.setAlpha(170)
         pen = QPen(border, 1.0)
@@ -3818,14 +5364,22 @@ class TopBar(QWidget):
         self.close_btn.setIcon(make_glyph("close", 16))
         self.search_box.refresh_theme()
         c = P()
+        rf = RF()
+        dark = THEME["mode"] == "dark"
+        # 标签容器 / 状态胶囊：扁平端是实色（Win11 分段控件感），液态端保持半透明芯片色
+        tabs_flat = QColor(c["flat"]) if dark else QColor(243, 243, 245, 255)
+        tabs_bg = _mix_color(tabs_flat, _css_color(c["tabs_bg"]), rf).name(QColor.HexArgb)
+        tabs_border = _mix_color(QColor(c["flat_border"]), _css_color(c["tabs_border"]), rf).name(QColor.HexArgb)
         self.tabs_wrap.setStyleSheet(
-            f"QFrame#tabsWrap {{ background: {c['tabs_bg']}; border: 1px solid {c['tabs_border']}; border-radius: 18px; }}"
+            f"QFrame#tabsWrap {{ background: {tabs_bg}; border: 1px solid {tabs_border}; border-radius: 18px; }}"
         )
         for b in getattr(self, "tab_btns", []):
             b.update()
         if getattr(self, "status_wrap", None) is not None:
+            chip_bg = _mix_color(QColor(c["flat"]), QColor(c["chip_bg"]), rf).name(QColor.HexArgb)
+            chip_border = _mix_color(QColor(c["flat_border"]), QColor(c["chip_border"]), rf).name(QColor.HexArgb)
             self.status_wrap.setStyleSheet(
-                f"QFrame#statusWrap {{ background: {c['chip_bg'].name(QColor.HexArgb)}; border: 1px solid {c['chip_border'].name(QColor.HexArgb)}; border-radius: 17px; }}"
+                f"QFrame#statusWrap {{ background: {chip_bg}; border: 1px solid {chip_border}; border-radius: 17px; }}"
             )
         self.update()
 
@@ -4059,6 +5613,47 @@ class PreviewDialog(QDialog):
         super().closeEvent(event)
 
 
+AUTOSTART_REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_VALUE_NAME = "WallpaperCalendar"
+
+
+def _autostart_command() -> str:
+    if getattr(sys, "frozen", False):
+        return f'"{Path(sys.executable).resolve()}" --autostart'
+    script = Path(__file__).resolve().parent.parent / "run_native.py"
+    return f'"{Path(sys.executable).resolve()}" "{script}" --autostart'
+
+
+def autostart_enabled() -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_REG_KEY, 0, winreg.KEY_READ) as k:
+            winreg.QueryValueEx(k, AUTOSTART_VALUE_NAME)
+        return True
+    except OSError:
+        return False
+
+
+def set_autostart_enabled(enabled: bool) -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_REG_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            if enabled:
+                winreg.SetValueEx(k, AUTOSTART_VALUE_NAME, 0, winreg.REG_SZ, _autostart_command())
+            else:
+                try:
+                    winreg.DeleteValue(k, AUTOSTART_VALUE_NAME)
+                except FileNotFoundError:
+                    pass
+        return True
+    except OSError:
+        return False
+
+
 class ToggleSwitch(QAbstractButton):
     """圆润的胶囊开关，带 150ms 弹性滑动。"""
 
@@ -4122,6 +5717,420 @@ class ToggleSwitch(QAbstractButton):
         p.end()
 
 
+class UpdateController(QObject):
+    """后台线程检查 / 下载更新，信号回到主线程刷新弹窗，避免界面卡顿。"""
+
+    check_done = Signal(dict)
+    check_failed = Signal(str)
+    progress = Signal(int, int)
+    download_done = Signal(dict)
+    download_failed = Signal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._checking = False
+        self._downloading = False
+
+    def check_async(self, url: str | None = None) -> None:
+        if self._checking:
+            return
+        self._checking = True
+
+        def work():
+            try:
+                info = check_for_update(url)
+            except Exception as exc:
+                self._checking = False
+                self.check_failed.emit(str(exc))
+            else:
+                self._checking = False
+                self.check_done.emit(info)
+
+        threading.Thread(target=work, daemon=True, name="wc-update-check").start()
+
+    def download_async(self, info: dict) -> None:
+        if self._downloading:
+            return
+        self._downloading = True
+        stage = Path(tempfile.gettempdir()) / "WallpaperCalendar-update"
+
+        def work():
+            last = [0.0]
+
+            def on_progress(done: int, total: int) -> None:
+                now = time.monotonic()
+                if done == total or now - last[0] >= 0.06:
+                    last[0] = now
+                    self.progress.emit(int(done), int(total))
+
+            try:
+                exe = prepare_update_exe(info, stage, on_progress)
+            except Exception as exc:
+                self._downloading = False
+                self.download_failed.emit(str(exc))
+            else:
+                self._downloading = False
+                self.download_done.emit({"exe": str(exe), "info": info})
+
+        threading.Thread(target=work, daemon=True, name="wc-update-download").start()
+
+
+class UpdateProgress(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._frac = 0.0
+        self._indeterminate = False
+        self.setFixedHeight(8)
+        self._t = QTimer(self)
+        self._t.setInterval(30)
+        self._t.timeout.connect(self._tick)
+
+    def _tick(self) -> None:
+        self._frac = (self._frac + 0.035) % 1.0
+        self.update()
+
+    def set_value(self, done: int, total: int) -> None:
+        if total > 0:
+            self._t.stop()
+            self._indeterminate = False
+            self._frac = max(0.0, min(1.0, done / total))
+        else:
+            if not self._t.isActive():
+                self._t.start()
+            self._indeterminate = True
+        self.update()
+
+    def reset(self) -> None:
+        self._t.stop()
+        self._indeterminate = False
+        self._frac = 0.0
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        c = P()
+        r = QRectF(self.rect())
+        p.setPen(Qt.NoPen)
+        track = QColor(c["panel_border"])
+        track.setAlpha(70)
+        p.setBrush(track)
+        p.drawRoundedRect(r, 4, 4)
+        accent = QColor(c["accent"])
+        p.setBrush(accent)
+        if self._indeterminate:
+            w = r.width() * 0.32
+            x = r.left() + (r.width() - w) * self._frac
+            p.drawRoundedRect(QRectF(x, r.top(), w, r.height()), 4, 4)
+        elif self._frac > 0:
+            p.drawRoundedRect(QRectF(r.left(), r.top(), max(8.0, r.width() * self._frac), r.height()), 4, 4)
+        p.end()
+
+
+class UpdateDialog(QDialog):
+    """发现新版本弹窗：展示更新内容、下载进度、校验与一键重启更新。"""
+
+    def __init__(self, win: "MainWindow", info: dict, manual: bool = True):
+        super().__init__(win)
+        self.win = win
+        self.info = info
+        self.manual = manual
+        self._mode = "result"
+        self._downloading = False
+        self._error_retry = False
+        self.setWindowTitle("应用更新")
+        self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setModal(True)
+        self.setFixedWidth(520)
+        self.setStyleSheet(self._dialog_qss())
+        self._build()
+        self._apply_result()
+
+    def _dialog_qss(self) -> str:
+        c = P()
+        border = c["border"]
+        bcss = f"rgba({border.red()}, {border.green()}, {border.blue()}, {border.alpha()})"
+        return app_qss() + f"""
+        QFrame#updCard {{ background: {c['qss_dialog_bg']}; border: 1px solid {bcss}; border-radius: 24px; }}
+        QLabel#updKicker {{ color: {c['faint']}; font-size: 10px; font-weight: 700; letter-spacing: 1.6px; }}
+        QLabel#updTitle {{ color: {c['qss_text']}; font-size: 22px; font-weight: 800; }}
+        QLabel#updSub {{ color: {c['qss_muted']}; font-size: 12px; font-weight: 600; }}
+        QLabel#updNotesTitle {{ color: {c['qss_muted']}; font-size: 10.5px; font-weight: 700; letter-spacing: 1.2px; }}
+        QLabel#updNotes {{ color: {c['qss_text']}; font-size: 12px; font-weight: 500; }}
+        QLabel#updStatus {{ color: {c['qss_muted']}; font-size: 11.5px; font-weight: 600; }}
+        QLabel#updStatus[err="true"] {{ color: {c['danger']}; }}
+        QFrame#updNotesBox {{ background: {c['btn_bg']}; border: 1px solid {c['btn_border']}; border-radius: 15px; }}
+        QPushButton#updCloseBtn {{ color: {c['qss_muted']}; background: transparent; border: 0; border-radius: 14px; font-size: 17px; font-weight: 700; padding: 0; }}
+        QPushButton#updCloseBtn:hover {{ color: {c['qss_text']}; background: {c['btn_bg']}; }}
+        """
+
+    def _build(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        self.card = QFrame()
+        self.card.setObjectName("updCard")
+        outer.addWidget(self.card)
+        lay = QVBoxLayout(self.card)
+        lay.setContentsMargins(26, 20, 26, 20)
+        lay.setSpacing(10)
+
+        head = QHBoxLayout()
+        left = QVBoxLayout()
+        left.setSpacing(3)
+        kicker = QLabel("SOFTWARE UPDATE · 应用更新")
+        kicker.setObjectName("updKicker")
+        left.addWidget(kicker)
+        self.title_lbl = QLabel("发现新版本")
+        self.title_lbl.setObjectName("updTitle")
+        self.title_lbl.setWordWrap(True)
+        left.addWidget(self.title_lbl)
+        head.addLayout(left, 1)
+        self.close_btn = QPushButton("×")
+        self.close_btn.setObjectName("updCloseBtn")
+        self.close_btn.setFixedSize(30, 30)
+        self.close_btn.setCursor(Qt.PointingHandCursor)
+        self.close_btn.clicked.connect(self.reject)
+        head.addWidget(self.close_btn, 0, Qt.AlignTop)
+        lay.addLayout(head)
+
+        self.sub_lbl = QLabel("")
+        self.sub_lbl.setObjectName("updSub")
+        self.sub_lbl.setWordWrap(True)
+        lay.addWidget(self.sub_lbl)
+
+        self.notes_box = QFrame()
+        self.notes_box.setObjectName("updNotesBox")
+        nl = QVBoxLayout(self.notes_box)
+        nl.setContentsMargins(14, 10, 10, 10)
+        nl.setSpacing(6)
+        nt = QLabel("更新内容 · WHAT'S NEW")
+        nt.setObjectName("updNotesTitle")
+        nl.addWidget(nt)
+        self.notes_scroll = QScrollArea()
+        self.notes_scroll.setWidgetResizable(True)
+        self.notes_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.notes_scroll.setFrameShape(QFrame.NoFrame)
+        self.notes_scroll.setFixedHeight(150)
+        self.notes_lbl = QLabel("")
+        self.notes_lbl.setObjectName("updNotes")
+        self.notes_lbl.setWordWrap(True)
+        self.notes_lbl.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        self.notes_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.notes_lbl.setContentsMargins(0, 0, 6, 0)
+        self.notes_scroll.setWidget(self.notes_lbl)
+        style_transparent_scroll(self.notes_scroll, self.notes_lbl)
+        nl.addWidget(self.notes_scroll)
+        lay.addWidget(self.notes_box)
+
+        self.status_lbl = QLabel("")
+        self.status_lbl.setObjectName("updStatus")
+        self.status_lbl.setWordWrap(True)
+        lay.addWidget(self.status_lbl)
+
+        self.progress = UpdateProgress()
+        self.progress.setVisible(False)
+        lay.addWidget(self.progress)
+        lay.addSpacing(4)
+
+        foot = QHBoxLayout()
+        foot.setSpacing(8)
+        self.page_btn = QPushButton("打开发布页")
+        self.page_btn.setObjectName("linkBtn")
+        self.page_btn.setCursor(Qt.PointingHandCursor)
+        self.page_btn.clicked.connect(self._open_page)
+        foot.addWidget(self.page_btn)
+        foot.addStretch(1)
+        self.secondary_btn = QPushButton("稍后再说")
+        self.secondary_btn.setObjectName("ghostBtn")
+        self.secondary_btn.setFixedHeight(34)
+        self.secondary_btn.setCursor(Qt.PointingHandCursor)
+        self.secondary_btn.clicked.connect(self.reject)
+        foot.addWidget(self.secondary_btn)
+        self.primary_btn = QPushButton("立即更新")
+        self.primary_btn.setObjectName("primaryBtn")
+        self.primary_btn.setFixedHeight(34)
+        self.primary_btn.setMinimumWidth(106)
+        self.primary_btn.setCursor(Qt.PointingHandCursor)
+        self.primary_btn.clicked.connect(self._on_primary)
+        foot.addWidget(self.primary_btn)
+        lay.addLayout(foot)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._center_on_win()
+
+    def _center_on_win(self) -> None:
+        try:
+            self.adjustSize()
+            geo = self.win.frameGeometry()
+            scr = screen_geo_for_rect(self.win.geometry(), self.win)
+            x = geo.center().x() - self.width() // 2
+            y = geo.center().y() - self.height() // 2
+            x = max(scr.left() + 12, min(x, scr.right() - self.width() - 12))
+            y = max(scr.top() + 12, min(y, scr.bottom() - self.height() - 12))
+            self.move(x, y)
+        except Exception:
+            pass
+
+    def _apply_result(self) -> None:
+        info = self.info
+        has = bool(info.get("has_update"))
+        asset = info.get("asset")
+        self._mode = "available" if (has and asset) else ("noasset" if has else "latest")
+        self._error_retry = False
+        self.status_lbl.setProperty("err", "false")
+        self.status_lbl.style().unpolish(self.status_lbl)
+        self.status_lbl.style().polish(self.status_lbl)
+        self.progress.setVisible(False)
+        self.progress.reset()
+        self.primary_btn.setEnabled(True)
+        self.secondary_btn.setEnabled(True)
+        self.close_btn.setEnabled(True)
+        self.page_btn.setVisible(True)
+        if has:
+            self.title_lbl.setText(f"发现新版本 v{info.get('version', '')}")
+            self.sub_lbl.setText(f"当前 v{info.get('current', __version__)}　→　最新 v{info.get('version', '')}")
+            self.notes_lbl.setText(str(info.get("notes") or "暂无更新说明。"))
+            self.notes_box.setVisible(True)
+            self.notes_scroll.setFixedHeight(150 if asset else 130)
+            if asset:
+                size_mb = int(asset.get("size") or 0) / (1024 * 1024)
+                size_txt = f" · 安装包约 {size_mb:.1f} MB" if size_mb > 0 else ""
+                self.status_lbl.setText(f"将从 GitHub Releases 下载并校验安装包{size_txt}，完成后自动替换并重启。")
+                self.primary_btn.setText("立即更新")
+                self.primary_btn.setVisible(True)
+                self.secondary_btn.setText("稍后再说")
+            else:
+                self.status_lbl.setText("这个新版本还没有上传可用的安装包，可以稍后再试，或前往 GitHub 查看发布说明。")
+                self.primary_btn.setVisible(False)
+                self.secondary_btn.setText("关闭")
+        else:
+            self.title_lbl.setText("已是最新版本")
+            self.sub_lbl.setText(f"当前 v{info.get('current', __version__)}　·　GitHub 上最新版本 v{info.get('version', '')}")
+            self.notes_box.setVisible(False)
+            self.status_lbl.setText("暂时没有新版本。以后有新版本时，这里会弹出更新说明并支持一键更新。")
+            self.primary_btn.setVisible(False)
+            self.secondary_btn.setText("关闭")
+            self.page_btn.setVisible(False)
+        self._center_on_win()
+
+    def set_downloading(self) -> None:
+        self._downloading = True
+        self._mode = "downloading"
+        self.primary_btn.setEnabled(False)
+        self.primary_btn.setText("下载中…")
+        self.secondary_btn.setEnabled(False)
+        self.close_btn.setEnabled(False)
+        self.page_btn.setVisible(False)
+        self.notes_scroll.setFixedHeight(110)
+        self.status_lbl.setProperty("err", "false")
+        self.status_lbl.style().unpolish(self.status_lbl)
+        self.status_lbl.style().polish(self.status_lbl)
+        self.status_lbl.setText("正在下载更新安装包…")
+        self.progress.setVisible(True)
+        self.progress.set_value(0, 0)
+        self._center_on_win()
+
+    def set_progress(self, done: int, total: int) -> None:
+        self.progress.set_value(done, total)
+        mb = done / (1024 * 1024)
+        if total > 0:
+            pct = max(0, min(100, int(done * 100 / total)))
+            tot_mb = total / (1024 * 1024)
+            self.status_lbl.setText(f"正在下载 {pct}%　·　{mb:.1f} / {tot_mb:.1f} MB")
+        else:
+            self.status_lbl.setText(f"正在下载　·　已获取 {mb:.1f} MB")
+
+    def set_verified(self) -> None:
+        self._downloading = False
+        self._mode = "verified"
+        self.status_lbl.setProperty("err", "false")
+        self.status_lbl.style().unpolish(self.status_lbl)
+        self.status_lbl.style().polish(self.status_lbl)
+        self.progress.set_value(100, 100)
+        self.primary_btn.setText("正在重启…")
+        self.status_lbl.setText("下载完成，校验通过，正在替换文件并重启到新版本…")
+        self.close_btn.setEnabled(False)
+
+    def set_error(self, msg: str, *, can_retry: bool = True) -> None:
+        self._downloading = False
+        self._error_retry = bool(can_retry and self.info.get("asset"))
+        self._mode = "error" if self._error_retry else "noasset"
+        self.status_lbl.setProperty("err", "true")
+        self.status_lbl.style().unpolish(self.status_lbl)
+        self.status_lbl.style().polish(self.status_lbl)
+        self.status_lbl.setText(msg)
+        self.progress.setVisible(False)
+        self.progress.reset()
+        self.primary_btn.setEnabled(True)
+        self.primary_btn.setVisible(self._error_retry or (self.info.get("has_update") and self.info.get("asset") is not None))
+        self.primary_btn.setText("重试")
+        self.secondary_btn.setEnabled(True)
+        self.secondary_btn.setText("关闭")
+        self.close_btn.setEnabled(True)
+        self.page_btn.setVisible(True)
+        self._center_on_win()
+
+    def set_check_error(self, msg: str) -> None:
+        self.info = {"has_update": False, "current": __version__, "version": "", "notes": "", "asset": None, "page_url": UPDATE_RELEASE_PAGE}
+        self._mode = "check_error"
+        self.title_lbl.setText("检查更新失败")
+        self.sub_lbl.setText(f"当前 v{__version__}")
+        self.notes_box.setVisible(False)
+        self.status_lbl.setProperty("err", "true")
+        self.status_lbl.style().unpolish(self.status_lbl)
+        self.status_lbl.style().polish(self.status_lbl)
+        self.status_lbl.setText(msg)
+        self.progress.setVisible(False)
+        self.primary_btn.setVisible(False)
+        self.secondary_btn.setText("关闭")
+        self.secondary_btn.setEnabled(True)
+        self.page_btn.setVisible(True)
+        self._center_on_win()
+
+    def set_source_mode_notice(self) -> None:
+        self._downloading = False
+        self._mode = "source_done"
+        self.status_lbl.setProperty("err", "false")
+        self.status_lbl.style().unpolish(self.status_lbl)
+        self.status_lbl.style().polish(self.status_lbl)
+        self.status_lbl.setText("已下载并校验通过。当前是源码运行模式，请使用打包后的 exe 来一键替换重启。")
+        self.primary_btn.setVisible(False)
+        self.secondary_btn.setEnabled(True)
+        self.secondary_btn.setText("关闭")
+        self.close_btn.setEnabled(True)
+
+    def _open_page(self) -> None:
+        url = str(self.info.get("page_url") or UPDATE_RELEASE_PAGE)
+        try:
+            QDesktopServices.openUrl(QUrl(url))
+        except Exception:
+            pass
+
+    def _on_primary(self) -> None:
+        if self._mode in ("available", "error"):
+            self.win._start_update_download(self)
+        elif self._mode == "latest":
+            self.reject()
+
+    def reject(self) -> None:
+        if self._downloading:
+            return
+        super().reject()
+
+    def closeEvent(self, event) -> None:
+        if self._downloading:
+            event.ignore()
+            return
+        try:
+            self.win._update_dialog = None
+        except Exception:
+            pass
+        super().closeEvent(event)
+
+
 class SettingsPanel(GlassFrame):
     """齿轮设置浮层：主题、整体透明度、背景光晕、毛玻璃柔化与动效，全部实时生效并自动保存。"""
 
@@ -4133,7 +6142,7 @@ class SettingsPanel(GlassFrame):
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(18, 15, 18, 14)
-        lay.setSpacing(9)
+        lay.setSpacing(8)
         self._body_labels: list[QLabel] = []
 
         head = QHBoxLayout()
@@ -4198,12 +6207,25 @@ class SettingsPanel(GlassFrame):
             "调整顶栏透射内容的模糊柔化程度，越高越朦胧",
             self._fmt_pct,
         )
-        self._add_slider(
-            lay, "液态折射强度", "refraction", 0, 100,
-            lambda v: f"{int(v)}%",
-            "控制整体材质风格：0% 为完全扁平（Win11 式实色卡片 + 轻阴影），100% 为完整液态玻璃折射；中间连续过渡",
-            self._fmt_pct,
-        )
+        mat_row = QHBoxLayout()
+        mat_row.setSpacing(10)
+        ml = QVBoxLayout()
+        ml.setSpacing(1)
+        mat_title = QLabel("液态玻璃材质")
+        mat_title.setStyleSheet("font-size: 12.5px; font-weight: 600;")
+        self._body_labels.append(mat_title)
+        mat_sub = QLabel("开：边缘折射的液态玻璃；关：Win11 式扁平实色 + 轻阴影")
+        mat_sub.setProperty("role", "muted")
+        mat_sub.setWordWrap(True)
+        mat_sub.setStyleSheet("font-size: 11px; font-weight: 600;")
+        ml.addWidget(mat_title)
+        ml.addWidget(mat_sub)
+        mat_row.addLayout(ml, 1)
+        self.material_switch = ToggleSwitch()
+        self.material_switch.setToolTip("一键在液态玻璃与扁平设计之间切换")
+        self.material_switch.toggled.connect(lambda checked: self.win.set_pref("refraction", 100 if checked else 0))
+        mat_row.addWidget(self.material_switch, 0, Qt.AlignVCenter)
+        lay.addLayout(mat_row)
 
         anim_row = QHBoxLayout()
         anim_row.setSpacing(10)
@@ -4223,6 +6245,69 @@ class SettingsPanel(GlassFrame):
         anim_row.addWidget(self.anim_switch, 0, Qt.AlignVCenter)
         lay.addLayout(anim_row)
 
+        auto_row = QHBoxLayout()
+        auto_row.setSpacing(10)
+        al2 = QVBoxLayout()
+        al2.setSpacing(1)
+        auto_title = QLabel("开机自动启动")
+        auto_title.setStyleSheet("font-size: 12.5px; font-weight: 600;")
+        self._body_labels.append(auto_title)
+        auto_sub = QLabel("登录 Windows 后静默启动，隐藏到托盘低功耗运行")
+        auto_sub.setProperty("role", "muted")
+        auto_sub.setWordWrap(True)
+        auto_sub.setStyleSheet("font-size: 11px; font-weight: 600;")
+        al2.addWidget(auto_title)
+        al2.addWidget(auto_sub)
+        auto_row.addLayout(al2, 1)
+        self.autostart_switch = ToggleSwitch()
+        self.autostart_switch.setToolTip("写入当前用户的开机启动项（HKCU Run），不需要管理员权限")
+        self.autostart_switch.toggled.connect(lambda checked: self.win.set_autostart(bool(checked)))
+        auto_row.addWidget(self.autostart_switch, 0, Qt.AlignVCenter)
+        lay.addLayout(auto_row)
+
+        adult_row = QHBoxLayout()
+        adult_row.setSpacing(10)
+        al3 = QVBoxLayout()
+        al3.setSpacing(1)
+        adult_title = QLabel("过滤成人内容（18+）")
+        adult_title.setStyleSheet("font-size: 12.5px; font-weight: 600;")
+        self._body_labels.append(adult_title)
+        adult_sub = QLabel("自动隐藏 Workshop 中标记为成人 / 限制级的壁纸，不参与随机与排期套用；关闭需确认已年满 18 岁")
+        adult_sub.setProperty("role", "muted")
+        adult_sub.setWordWrap(True)
+        adult_sub.setStyleSheet("font-size: 11px; font-weight: 600;")
+        al3.addWidget(adult_title)
+        al3.addWidget(adult_sub)
+        adult_row.addLayout(al3, 1)
+        self.adult_switch = ToggleSwitch()
+        self.adult_switch.setToolTip("开：过滤成人壁纸；关：确认年满 18 岁后才会显示")
+        self.adult_switch.toggled.connect(self._on_adult_toggled)
+        adult_row.addWidget(self.adult_switch, 0, Qt.AlignVCenter)
+        lay.addLayout(adult_row)
+
+        upd_row = QHBoxLayout()
+        upd_row.setSpacing(10)
+        ul = QVBoxLayout()
+        ul.setSpacing(1)
+        upd_title = QLabel("检查更新")
+        upd_title.setStyleSheet("font-size: 12.5px; font-weight: 600;")
+        self._body_labels.append(upd_title)
+        self.update_sub = QLabel(f"当前 v{__version__} · 从 GitHub 检查并安装新版本")
+        self.update_sub.setProperty("role", "muted")
+        self.update_sub.setWordWrap(True)
+        self.update_sub.setStyleSheet("font-size: 11px; font-weight: 600;")
+        ul.addWidget(upd_title)
+        ul.addWidget(self.update_sub)
+        upd_row.addLayout(ul, 1)
+        self.update_btn = QPushButton("检查更新")
+        self.update_btn.setObjectName("ghostBtn")
+        self.update_btn.setFixedHeight(29)
+        self.update_btn.setCursor(Qt.PointingHandCursor)
+        self.update_btn.setStyleSheet("QPushButton#ghostBtn { padding: 0 11px; font-size: 11.5px; border-radius: 12px; }")
+        self.update_btn.clicked.connect(self.win.check_updates_manual)
+        upd_row.addWidget(self.update_btn, 0, Qt.AlignVCenter)
+        lay.addLayout(upd_row)
+
         lay.addWidget(self._divider())
 
         self.preset_btn = QPushButton("重新套用推荐壁纸预设")
@@ -4238,11 +6323,31 @@ class SettingsPanel(GlassFrame):
         hint.setWordWrap(True)
         hint.setStyleSheet("font-size: 11px; font-weight: 600;")
         lay.addWidget(hint)
+
+        about = QLabel(f"作者 {APP_AUTHOR}　·　{APP_LICENSE}　·　v{__version__}")
+        about.setProperty("role", "muted")
+        about.setAlignment(Qt.AlignCenter)
+        about.setStyleSheet("font-size: 10.5px; font-weight: 600;")
+        about.setToolTip(
+            f"Wallpaper Calendar v{__version__}\n"
+            f"{APP_COPYRIGHT}\n"
+            f"{PROJECT_URL}\n"
+            f"Licensed under the Apache License, Version 2.0"
+        )
+        lay.addWidget(about)
         self.refresh_theme()
 
     @staticmethod
     def _fmt_pct(v) -> str:
         return f"{int(v)}%"
+
+    def set_update_status(self, text: str, busy: bool = False) -> None:
+        try:
+            self.update_sub.setText(text)
+            self.update_btn.setEnabled(not busy)
+            self.update_btn.setText("检查中…" if busy else "检查更新")
+        except Exception:
+            pass
 
     def _divider(self) -> QFrame:
         line = QFrame()
@@ -4297,12 +6402,34 @@ class SettingsPanel(GlassFrame):
         self.dark_btn.setChecked(THEME["mode"] == "dark")
         self.light_btn.setChecked(THEME["mode"] == "light")
         self.anim_switch.set_checked_quiet(bool(self.win.prefs.get("animations", True)))
+        self.material_switch.set_checked_quiet(int(self.win.prefs.get("refraction", 100)) >= 50)
+        self.autostart_switch.set_checked_quiet(bool(self.win.prefs.get("autostart", False)))
+        self.adult_switch.set_checked_quiet(bool(self.win.prefs.get("filter_adult", True)))
         for line in self.findChildren(QFrame, "setDivider"):
             line.setStyleSheet(f"QFrame#setDivider {{ background: {c['panel_border'].name(QColor.HexArgb)}; border: 0; }}")
         for key, sl in self.sliders.items():
             if key in self.formats and key in self.value_labels:
                 self.value_labels[key].setText(self.formats[key](sl.value()))
         self.update()
+
+    def _on_adult_toggled(self, checked: bool) -> None:
+        if checked:
+            self.win.set_filter_adult(True)
+            return
+        # 关闭过滤属于放开 18+ 内容，必须显式确认年龄，取消则弹回开启态
+        box = QMessageBox(self.win)
+        box.setWindowTitle("确认已年满 18 岁")
+        box.setIcon(QMessageBox.Warning)
+        box.setText("关闭成人内容过滤后，将显示并允许套用成人（18+）壁纸。")
+        box.setInformativeText("请确认您已年满 18 岁，并自愿查看此类内容。")
+        yes = box.addButton("我已年满 18 岁，关闭过滤", QMessageBox.AcceptRole)
+        no = box.addButton("取消", QMessageBox.RejectRole)
+        box.setDefaultButton(no)
+        box.exec()
+        if box.clickedButton() is yes:
+            self.win.set_filter_adult(False)
+        else:
+            self.adult_switch.set_checked_quiet(True)
 
     def _reset(self) -> None:
         self.win.reset_prefs()
@@ -4484,7 +6611,7 @@ class OnboardingPage(QWidget):
             btn_row.addWidget(self.skip_btn)
         btn_row.addStretch(1)
         left.addLayout(btn_row)
-        note = QLabel("之后可在右上角齿轮里随时重新套用 · 只改排期，不修改 Wallpaper Engine 的配置与壁纸文件")
+        note = QLabel("之后可在右上角设置图标里随时重新套用 · 只改排期，不修改 Wallpaper Engine 的配置与壁纸文件")
         note.setProperty("role", "faint")
         note.setStyleSheet("font-size: 10.5px; font-weight: 600;")
         note.setWordWrap(True)
@@ -4664,8 +6791,306 @@ class OnboardingPage(QWidget):
         self._apply_responsive()
 
 
+class MorphOverlay(QWidget):
+    """独立的顶层「蒙版」过渡层：只在缩小 / 放大动画的约 0.2 秒内出现。
+
+    点击瞬间由它用旧窗口快照原样盖住真窗口（第一帧与点击前完全一致，不闪不暗），
+    随后真窗口藏在蒙版下面换尺寸 / 重排 / 渲染；蒙版先把旧快照快速收放到目标 1.03 倍，
+    再硬切到清晰的新界面快照并回落到 100%。新快照始终不小于真窗口，所以回落中途就能
+    把真窗口垫在蒙版下面，等它 exposed 后动画正好结束，立即撤蒙版 —— 不提前撤、不空窗、
+    也不在结尾停顿等窗口上屏。
+    """
+
+    def __init__(self):
+        super().__init__(
+            None,
+            Qt.Tool
+            | Qt.FramelessWindowHint
+            | Qt.WindowStaysOnTopHint
+            | Qt.WindowDoesNotAcceptFocus,
+        )
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        # 蒙版存在期间拦截点击，避免动画中途误触到下面的窗口
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setFocusPolicy(Qt.NoFocus)
+        self._from_pix: QPixmap | None = None
+        self._to_pix: QPixmap | None = None
+        self._to_blur: QPixmap | None = None
+        self._to_blur_size = QSize()
+        self._from_size = QSize()
+        self._to_size = QSize()
+        self._rect_from = QRectF()
+        self._rect_to = QRectF()
+        self._expanding = False
+        self._t = 0.0
+        self._lin = 0.0
+        self._switch = 0.42
+        self._overshoot = 1.03
+        self._anim: QVariantAnimation | None = None
+        self._on_finished = None
+        self._on_switch = None
+        self._did_switch = False
+        self._anim_ms = 1
+        self._paint_count = 0
+        self._easing = bezier_ease(0.22, 1.0, 0.36, 1.0)
+
+    def configure(
+        self,
+        union_rect: QRect,
+        from_pix: QPixmap,
+        to_pix: QPixmap | None,
+        from_geo: QRect,
+        to_geo: QRect,
+        *,
+        expanding: bool,
+        ms: int,
+    ) -> None:
+        self.stop_anim()
+        self._from_pix = from_pix
+        self._to_pix = to_pix
+        self._to_blur = None
+        self._to_blur_size = QSize()
+        self._from_size = QSize(from_geo.width(), from_geo.height())
+        self._to_size = QSize(to_geo.width(), to_geo.height())
+        self._rect_from = QRectF(from_geo.translated(-union_rect.topLeft()))
+        self._rect_to = QRectF(to_geo.translated(-union_rect.topLeft()))
+        self._expanding = bool(expanding)
+        # 前 42% 先把旧界面快照收 / 放到目标的约 1.03 倍，随后硬切入清晰的新界面快照，
+        # 从略大一圈回落到 100%。第二段面积始终 >= 目标窗口，真窗口可以安心垫在蒙版下。
+        self._switch = 0.42
+        self._overshoot = 1.028 if self._expanding else 1.035
+        self._t = 0.0
+        self._lin = 0.0
+        self._on_finished = None
+        self._on_switch = None
+        self._did_switch = False
+        self._paint_count = 0
+        self._anim_ms = max(1, int(ms))
+        self.setGeometry(union_rect)
+
+    def set_target(self, to_pix: QPixmap, to_size: QSize) -> None:
+        self._to_pix = to_pix
+        self._to_size = QSize(to_size)
+        self._to_blur = None
+        self._to_blur_size = QSize()
+        if self._expanding and to_pix is not None and not to_pix.isNull():
+            # 放大第一段用极轻量的降采样预览铺一块柔焦底，避免把 244×340 的迷你快照硬拉大
+            try:
+                img = to_pix.toImage()
+                if not img.isNull():
+                    w0 = max(12, min(64, img.width()))
+                    h0 = max(8, int(round(img.height() * w0 / max(1, img.width()))))
+                    tiny = img.scaled(w0, h0, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+                    bw = 168
+                    bh = max(16, int(round(img.height() * bw / max(1, img.width()))))
+                    soft = tiny.scaled(bw, bh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+                    self._to_blur = QPixmap.fromImage(soft)
+                    self._to_blur_size = QSize(bw, bh)
+            except Exception:
+                self._to_blur = None
+        self._maybe_switch()
+        self.update()
+
+    def show_frozen(self) -> None:
+        """先把第一帧完整画出来并推到屏幕上，之后才允许隐藏真窗口。"""
+        self.show()
+        self.raise_()
+        self.update()
+        self.repaint()
+
+    def _maybe_switch(self) -> None:
+        if self._did_switch:
+            return
+        if self._lin >= self._switch and self._to_pix is not None and not self._to_pix.isNull():
+            self._did_switch = True
+            cb = self._on_switch
+            self._on_switch = None
+            if cb is not None:
+                try:
+                    cb()
+                except Exception:
+                    pass
+
+    def stop_anim(self) -> None:
+        if self._anim is not None:
+            try:
+                self._anim.stop()
+                self._anim.deleteLater()
+            except Exception:
+                pass
+            self._anim = None
+        self._on_finished = None
+
+    def start_anim(self, on_finished, on_switch=None) -> None:
+        self.stop_anim()
+        self._on_finished = on_finished
+        self._on_switch = on_switch
+        anim = QVariantAnimation(self)
+        anim.setDuration(self._anim_ms)
+        anim.setStartValue(0.0)
+        anim.setEndValue(1.0)
+
+        def on_value(_value) -> None:
+            try:
+                dur = max(1, anim.duration())
+                lin = max(0.0, min(1.0, anim.currentTime() / dur))
+                self._lin = lin
+                self._t = max(0.0, min(1.0, self._easing.valueForProgress(lin)))
+                self._maybe_switch()
+            except Exception:
+                pass
+            self.update()
+
+        anim.valueChanged.connect(on_value)
+
+        def finish() -> None:
+            self._lin = 1.0
+            self._t = 1.0
+            self._anim = None
+            try:
+                anim.deleteLater()
+            except Exception:
+                pass
+            self._maybe_switch()
+            self.update()
+            cb = self._on_finished
+            self._on_finished = None
+            if cb is not None:
+                try:
+                    cb()
+                except Exception:
+                    pass
+
+        anim.finished.connect(finish)
+        self._anim = anim
+        anim.start()
+
+    @staticmethod
+    def _ss(x: float, a: float, b: float) -> float:
+        t = max(0.0, min(1.0, (x - a) / max(1e-6, b - a)))
+        return t * t * (3.0 - 2.0 * t)
+
+    @staticmethod
+    def _lerp_rect(a: QRectF, b: QRectF, t: float) -> QRectF:
+        return QRectF(
+            a.left() + (b.left() - a.left()) * t,
+            a.top() + (b.top() - a.top()) * t,
+            max(1.0, a.width() + (b.width() - a.width()) * t),
+            max(1.0, a.height() + (b.height() - a.height()) * t),
+        )
+
+    @staticmethod
+    def _scale_rect(rect: QRectF, k: float) -> QRectF:
+        c = rect.center()
+        w = max(1.0, rect.width() * k)
+        h = max(1.0, rect.height() * k)
+        return QRectF(c.x() - w / 2.0, c.y() - h / 2.0, w, h)
+
+    @staticmethod
+    def _ease_out_quad(x: float) -> float:
+        t = 1.0 - max(0.0, min(1.0, x))
+        return 1.0 - t * t
+
+    @staticmethod
+    def _ease_out_cubic(x: float) -> float:
+        t = 1.0 - max(0.0, min(1.0, x))
+        return 1.0 - t * t * t
+
+    def _draw_cover(self, p: QPainter, pix: QPixmap | None, area: QRectF, src_size: QSize, opacity: float = 1.0) -> None:
+        if pix is None or pix.isNull() or opacity <= 0.004:
+            return
+        sw, sh = float(src_size.width()), float(src_size.height())
+        if sw <= 0 or sh <= 0:
+            return
+        w, h = max(1.0, area.width()), max(1.0, area.height())
+        scale = max(w / sw, h / sh)
+        dw, dh = sw * scale, sh * scale
+        x = area.left() + (w - dw) / 2.0
+        y = area.top() + (h - dh) / 2.0
+        draw_pix_fill(p, pix, QRectF(x, y, dw, dh), opacity)
+
+    def _draw_contain(self, p: QPainter, pix: QPixmap | None, area: QRectF, src_size: QSize, opacity: float = 1.0, max_scale: float | None = None) -> None:
+        """等比完整放进蒙版区域：不裁切、不拉变形；max_scale 可限制旧快照被放大的倍数。"""
+        if pix is None or pix.isNull() or opacity <= 0.004:
+            return
+        sw, sh = float(src_size.width()), float(src_size.height())
+        if sw <= 0 or sh <= 0:
+            return
+        w, h = max(1.0, area.width()), max(1.0, area.height())
+        scale = min(w / sw, h / sh)
+        if max_scale is not None:
+            scale = min(scale, float(max_scale))
+        dw, dh = sw * scale, sh * scale
+        x = area.left() + (w - dw) / 2.0
+        y = area.top() + (h - dh) / 2.0
+        draw_pix_fill(p, pix, QRectF(x, y, dw, dh), opacity)
+
+    def paintEvent(self, event) -> None:
+        if self._from_pix is None or self._from_pix.isNull():
+            return
+        p = QPainter(self)
+        self._paint_content(p)
+        p.end()
+        self._paint_count += 1
+
+    def _paint_content(self, p: QPainter) -> None:
+        if self._from_pix is None or self._from_pix.isNull():
+            return
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        lin = max(0.0, min(1.0, self._lin))
+        fr, to = self._rect_from, self._rect_to
+        mid = self._scale_rect(to, self._overshoot)
+        first_phase = lin < self._switch or self._to_pix is None or self._to_pix.isNull()
+        if first_phase:
+            # 第一段：旧界面快照平滑收 / 放到目标的略大一圈（蒙版边缘）。
+            # 用二次缓出而不是更陡的曲线：前 6 帧每一帧都有肉眼可见的连续形变，
+            # 不会出现「第一帧还满屏、第二帧就已经缩没 / 撑满」的跳变感。
+            q = max(0.0, min(1.0, lin / max(1e-6, self._switch)))
+            e = self._ease_out_quad(q)
+            area = self._lerp_rect(fr, mid, e)
+            if lin >= self._switch:
+                # 目标快照还没渲染完时先定格在 1.03 倍旧画面上，绝不提前硬切
+                area = mid
+            pix, src_size = self._from_pix, self._from_size
+            expanding_first = bool(self._expanding)
+        else:
+            # 第二段：硬切到清晰的新界面快照，从约 1.03 倍快速回落到 100%。
+            # 全程面积 >= 真窗口，垫在下面的真窗口不会从蒙版边缘露出来。
+            q = max(0.0, min(1.0, (lin - self._switch) / max(1e-6, 1.0 - self._switch)))
+            e = self._ease_out_cubic(q)
+            factor = self._overshoot + (1.0 - self._overshoot) * e
+            area = self._scale_rect(to, factor)
+            pix, src_size = self._to_pix, self._to_size
+            expanding_first = False
+        radius = 21.0
+        path = QPainterPath()
+        path.addRoundedRect(area.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
+        p.save()
+        p.setClipPath(path)
+        if expanding_first:
+            # 放大时旧迷你快照绝不 cover 放大裁切：整块蒙版以柔焦的新界面作玻璃底，
+            # 旧迷你快照按原比例完整居中摆放，随后硬切到清晰主界面回弹落位。
+            dark = THEME["mode"] == "dark"
+            p.fillPath(path, QColor(22, 24, 29, 244) if dark else QColor(242, 244, 248, 244))
+            if self._to_blur is not None and not self._to_blur.isNull():
+                self._draw_cover(p, self._to_blur, area, self._to_blur_size, 0.94)
+                p.fillPath(path, QColor(0, 0, 0, 32) if dark else QColor(255, 255, 255, 40))
+            # 旧迷你快照只轻微放大（≤1.16×）完整居中，作为玻璃展开时的「起点残影」，
+            # 随后在第二段硬切到清晰主界面，不会出现巨大化或裁切变形。
+            self._draw_contain(p, self._from_pix, area, self._from_size, 1.0, max_scale=1.16)
+        else:
+            self._draw_cover(p, pix, area, src_size, 1.0)
+        p.restore()
+        pen = QPen(P()["border"])
+        pen.setWidthF(1.1)
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        p.drawPath(path)
+
+
 class MainWindow(QWidget):
-    def __init__(self, base_dir: Path, screenshot_arg: str | None = None, mini_arg: bool = False):
+    def __init__(self, base_dir: Path, screenshot_arg: str | None = None, mini_arg: bool = False, autostart_arg: bool = False):
         super().__init__()
         self.base_dir = base_dir
         self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint | Qt.WindowMinMaxButtonsHint)
@@ -4689,7 +7114,10 @@ class MainWindow(QWidget):
             "glow": max(0, min(100, int(saved_prefs.get("glow", 85)))),
             "blur": max(0, min(100, int(saved_prefs.get("blur", 60)))),
             "animations": bool(saved_prefs.get("animations", True)),
-            "refraction": max(0, min(100, int(saved_prefs.get("refraction", 100)))),
+            "refraction": 100 if int(saved_prefs.get("refraction", 100)) >= 50 else 0,
+            "autostart": autostart_enabled(),
+            # 成人内容过滤默认开启：扫描到的 18+ 壁纸不展示、不套用，需在设置里显式确认关闭
+            "filter_adult": bool(saved_prefs.get("filter_adult", True)),
         }
         APPEARANCE["transparency"] = self.prefs["transparency"]
         APPEARANCE["glow"] = self.prefs["glow"]
@@ -4706,6 +7134,9 @@ class MainWindow(QWidget):
         self.onboarded = bool(saved_state.get("onboarded", False))
         self.preset_meta: dict = dict(saved_state.get("preset")) if isinstance(saved_state.get("preset"), dict) else {}
         self._mini_arg = bool(mini_arg)
+        self._autostart_arg = bool(autostart_arg)
+        self._quitting = False
+        self._tray_hint_shown = False
         self.cards: list[CardItem] = []
         self._year_plans_cache: dict[int, list[DayPlan]] = {}
         self._by_id: dict[str, CardItem] = {}
@@ -4718,6 +7149,8 @@ class MainWindow(QWidget):
         self._online_worker_result: list[dict] = []
         self._online_poll_timer: QTimer | None = None
         self._online_notify = False
+        self.custom_events: list[dict] = []
+        self._init_custom_events(saved_state)
         self._apply_preset_flags()
         self._build_cards()
         self.is_mini = False
@@ -4737,10 +7170,15 @@ class MainWindow(QWidget):
         self._morph_t = 0.0
         self._morph_lin = 0.0
         self._morph_expanding = False
+        # 形变动画的本地起止矩形：窗口几何一次性到位，动画只在固定窗口内画快照，
+        # 避免逐帧 setGeometry 触发原生窗口重排导致的卡顿
+        self._morph_rect_from = QRectF()
+        self._morph_rect_to = QRectF()
         self._normal_geo: QRect | None = None
         self._last_today = None
-        self._toggle_times: list[float] = []
-        self._egg_shown_at = 0.0
+        # 缩小 / 放大过渡：独立顶层过渡层 + 动画进行中标记（期间拒绝重复触发与跟随 timer 干扰）
+        self._overlay: MorphOverlay | None = None
+        self._transition_active = False
         # 液态玻璃 / 缩放拖拽 / 跟随状态
         self._glass_pending = False
         # 整窗背景缓存：渐变+环境光只渲染一次，玻璃折射直接采样它，重绘不再重复画渐变
@@ -4850,14 +7288,43 @@ class MainWindow(QWidget):
         self.clock_timer.timeout.connect(self._tick_clock)
         self.clock_timer.start()
         self.we_timer = QTimer(self)
-        self.we_timer.setInterval(900)
+        self.we_timer.setInterval(1500)
         self.we_timer.timeout.connect(self._tick_we)
         self.we_timer.start()
-        # 16ms 轻量跟随：只对缓存的 WE 窗口句柄做一次 GetWindowRect，拖动 WE 时缩小版能实时贴住
+        # 16ms 轻量跟随：只对缓存的 WE 窗口句柄做一次 GetWindowRect，拖动 WE 时缩小版能实时贴住。
+        # 平时不启动，只有「缩小态 + 已贴合」时才由 _sync_follow_timer 开启，避免空转耗电。
         self.follow_timer = QTimer(self)
         self.follow_timer.setInterval(16)
         self.follow_timer.timeout.connect(self._follow_tick)
-        self.follow_timer.start()
+
+        # 插拔显示器 / 切换主屏时重新贴合或把窗口收回可见区域
+        try:
+            app_inst = QApplication.instance()
+            if app_inst is not None:
+                app_inst.screenAdded.connect(self._on_screens_changed)
+                app_inst.screenRemoved.connect(self._on_screens_changed)
+                app_inst.primaryScreenChanged.connect(self._on_screens_changed)
+        except Exception:
+            pass
+
+        # 应用内更新：后台线程检查 / 下载，结果回到主线程弹窗
+        self.update_controller = UpdateController(self)
+        self.update_controller.check_done.connect(self._on_update_checked)
+        self.update_controller.check_failed.connect(self._on_update_failed)
+        self.update_controller.progress.connect(self._on_update_progress)
+        self.update_controller.download_done.connect(self._on_update_downloaded)
+        self.update_controller.download_failed.connect(self._on_update_download_failed)
+        self._update_checking = False
+        self._update_downloading = False
+        self._update_manual = False
+        self._update_dialog = None
+        self._update_info = None
+        self.update_interval_timer = QTimer(self)
+        self.update_interval_timer.setInterval(4 * 60 * 60 * 1000)
+        self.update_interval_timer.timeout.connect(self._auto_check_updates)
+        self.update_interval_timer.start()
+        if not os.environ.get("WALLPAPER_CALENDAR_DISABLE_UPDATE_CHECK"):
+            QTimer.singleShot(3500, self._auto_check_updates)
 
         self.resize(MAIN_W, MAIN_H)
         self.setMinimumSize(MAIN_MIN_W, MAIN_MIN_H)
@@ -4872,13 +7339,16 @@ class MainWindow(QWidget):
             self.stack.set_index(3, animate=False)
         QTimer.singleShot(0, self.notify_glass)
         QTimer.singleShot(80, self.notify_glass)
-        QTimer.singleShot(600, self._warm_video_thumbs)
-        if not mini_arg:
+        if not autostart_arg:
+            QTimer.singleShot(600, self._warm_video_thumbs)
+        if not mini_arg and not autostart_arg:
             QTimer.singleShot(1400, self._prebuild_pages)
             QTimer.singleShot(2600, self._auto_refresh_winter_online)
 
         if mini_arg:
             QTimer.singleShot(500, self.shrink_to_mini)
+        if autostart_arg:
+            QTimer.singleShot(0, lambda: self._enter_tray_mode(silent=True))
         if screenshot_arg:
             QTimer.singleShot(900, lambda: self._grab_to(screenshot_arg))
 
@@ -4889,6 +7359,9 @@ class MainWindow(QWidget):
             return
         disabled = set(str(x) for x in (meta.get("disabled_rules") or []))
         for r in self.config.rules:
+            if getattr(r, "custom", False):
+                # 用户在年度日历里亲手添加的生日 / 纪念日：不受一键预设停用影响
+                continue
             r.enabled = r.name not in disabled
         try:
             n = int(meta.get("changes_per_year", 12))
@@ -4901,8 +7374,9 @@ class MainWindow(QWidget):
         """返回按当前归类分好的已安装 WE 壁纸池，以及所有已安装 WE 壁纸总数。"""
         pool: dict[str, list[CardItem]] = {}
         total = 0
+        filter_adult = self.adult_filter_on()
         for c in self.cards:
-            if c.online or c.we_entry is None:
+            if c.online or c.we_entry is None or (filter_adult and c.adult):
                 continue
             try:
                 if not Path(c.we_entry).exists():
@@ -4922,6 +7396,8 @@ class MainWindow(QWidget):
         enabled: list[str] = []
         disabled: list[str] = []
         for r in self.config.rules:
+            if getattr(r, "custom", False):
+                continue
             pack = r.pack or self.config.fallback_pack
             ok = (
                 r.enabled
@@ -4939,6 +7415,8 @@ class MainWindow(QWidget):
             disabled = []
             enabled = []
             for r in self.config.rules:
+                if getattr(r, "custom", False):
+                    continue
                 pack = r.pack or self.config.fallback_pack
                 if r.kind in ("solar_term", "anniversary") or pack not in by_cat or pack == UNCATEGORIZED_ID:
                     disabled.append(r.name)
@@ -4992,7 +7470,8 @@ class MainWindow(QWidget):
         old_cp = self.config.yearly_plan.changes_per_year
         old_en = self.config.yearly_plan.enabled
         for r in self.config.rules:
-            r.enabled = r.name in enabled_names
+            if not getattr(r, "custom", False):
+                r.enabled = r.name in enabled_names
         self.config.yearly_plan.enabled = True
         self.config.yearly_plan.changes_per_year = 12
         self._year_plans_cache.clear()
@@ -5118,6 +7597,299 @@ class MainWindow(QWidget):
         self.switch_page(1)
         self.show_toast(f"已重新套用推荐预设：未来一年 {data['event_count']} 个换壁纸节点", 4800)
 
+    # ---------- custom events（年度日历右键：生日 / 纪念日） ----------
+    @staticmethod
+    def _sanitize_event(raw) -> dict | None:
+        if not isinstance(raw, dict):
+            return None
+        cal = raw.get("calendar") if raw.get("calendar") in ("solar", "lunar") else "solar"
+        try:
+            month, day = int(raw.get("month")), int(raw.get("day"))
+        except Exception:
+            return None
+        if not (1 <= month <= 12 and 1 <= day <= 31):
+            return None
+        kind = raw.get("kind") if raw.get("kind") in ("birthday", "anniversary") else "anniversary"
+        name = str(raw.get("name") or ("生日" if kind == "birthday" else "纪念日")).strip()[:24]
+        if not name:
+            name = "生日" if kind == "birthday" else "纪念日"
+        since = raw.get("since")
+        if since in (None, ""):
+            since = None
+        else:
+            try:
+                since = int(since)
+            except Exception:
+                since = None
+        return {
+            "id": str(raw.get("id") or f"evt_{uuid.uuid4().hex[:10]}"),
+            "name": name,
+            "kind": kind,
+            "calendar": cal,
+            "month": month,
+            "day": day,
+            "is_leap": bool(raw.get("is_leap", False)) if cal == "lunar" else False,
+            "since": since,
+            "message": str(raw.get("message") or "").strip()[:80],
+            "pack": str(raw.get("pack") or "anniversary").strip() or "anniversary",
+            "enabled": bool(raw.get("enabled", True)),
+        }
+
+    def _init_custom_events(self, saved_state: dict) -> None:
+        """首次升级到 v0.09 时把 rules.json 里自带的生日 / 纪念日迁进可编辑列表；
+        已应用一键预设而被停用的内置纪念日保持停用，右键编辑保存后才重新启用。"""
+        raw = saved_state.get("custom_events") if isinstance(saved_state, dict) else None
+        if isinstance(saved_state, dict) and saved_state.get("events_seeded") and isinstance(raw, list):
+            self.custom_events = [ev for ev in (self._sanitize_event(e) for e in raw) if ev]
+            self._rebuild_event_rules()
+            return
+        preset = saved_state.get("preset") if isinstance(saved_state, dict) and isinstance(saved_state.get("preset"), dict) else {}
+        disabled = set(str(x) for x in (preset.get("disabled_rules") or []))
+        events: list[dict] = []
+        for i, r in enumerate(self.config.rules):
+            if r.kind != "anniversary":
+                continue
+            val = r.value if isinstance(r.value, dict) else {}
+            cal = "lunar" if val.get("lunar") else "solar"
+            is_leap = False
+            try:
+                if cal == "lunar":
+                    raw_l = str(val["lunar"]).strip()
+                    is_leap = raw_l.startswith("闰")
+                    mm_s, dd_s = raw_l.lstrip("闰").split("-", 1)
+                    mm, dd = int(mm_s), int(dd_s)
+                else:
+                    mm, dd = int(val["month"]), int(val["day"])
+            except Exception:
+                continue
+            kind = "birthday" if ("生日" in r.name and "纪念" not in r.name) else "anniversary"
+            since = val.get("since")
+            events.append(self._sanitize_event({
+                "id": f"evt_builtin_{i}_{uuid.uuid4().hex[:6]}",
+                "name": r.name,
+                "kind": kind,
+                "calendar": cal,
+                "month": mm,
+                "day": dd,
+                "is_leap": is_leap,
+                "since": since,
+                "message": r.message or "",
+                "pack": str(r.pack or "anniversary"),
+                "enabled": bool(r.enabled) and r.name not in disabled,
+            }))
+        self.custom_events = [e for e in events if e]
+        self._rebuild_event_rules()
+
+    @staticmethod
+    def _default_event_message(ev: dict) -> str:
+        name = str(ev.get("name") or "纪念日")
+        has_years = ev.get("since") not in (None, "")
+        if ev.get("kind") == "birthday":
+            if has_years:
+                if name in ("生日", "我的生日"):
+                    return "生日快乐！今天是你 {years} 岁生日。"
+                return f"生日快乐！今天是{name}，{{years}} 岁啦。"
+            return f"生日快乐！今天是{name}。"
+        if has_years:
+            return f"今天是「{name}」，{{years}} 周年纪念日。"
+        return f"今天是「{name}」纪念日。"
+
+    def _rebuild_event_rules(self) -> None:
+        base = [r for r in self.config.rules if r.kind != "anniversary"]
+        for idx, ev in enumerate(self.custom_events):
+            if ev.get("calendar") == "lunar":
+                lunar = f"{int(ev['month']):02d}-{int(ev['day']):02d}"
+                if ev.get("is_leap"):
+                    lunar = "闰" + lunar
+                ann: dict = {"lunar": lunar}
+            else:
+                ann = {"month": int(ev["month"]), "day": int(ev["day"])}
+            if ev.get("since") not in (None, ""):
+                ann["since"] = int(ev["since"])
+            msg = str(ev.get("message") or "").strip() or self._default_event_message(ev)
+            pack_id = str(ev.get("pack") or "anniversary")
+            if pack_id not in self.packs:
+                pack_id = "anniversary"
+            raw = {
+                "name": ev.get("name") or "纪念日",
+                "anniversary": ann,
+                "pack": pack_id,
+                "priority": 100,
+                "message": msg,
+                "enabled": bool(ev.get("enabled", True)),
+            }
+            try:
+                rule = parse_rule(raw, len(base) + idx)
+            except Exception:
+                continue
+            rule.custom = True
+            base.append(rule)
+        self.config.rules = base
+
+    def open_event_manager(self) -> None:
+        if self.is_mini or self._transition_active:
+            return
+        try:
+            self.hide_settings_panel(False)
+        except Exception:
+            pass
+        dlg = EventManagerDialog(self)
+        dlg.exec()
+
+    def open_year_date(self, d: date) -> None:
+        if self.is_mini:
+            self.expand_from_mini()
+            QTimer.singleShot(260, lambda: self.open_year_date(d))
+            return
+        self.switch_page(2)
+        QTimer.singleShot(40, lambda: self._goto_year_date(d))
+
+    def _goto_year_date(self, d: date) -> None:
+        try:
+            if not self.year_page._built:
+                self.year_page.rebuild()
+            self.year_page.goto_date(d)
+        except Exception:
+            pass
+
+    def events_on_date(self, d: date) -> list[dict]:
+        info = get_lunar_info(d)
+        out: list[dict] = []
+        for ev in self.custom_events:
+            if ev.get("calendar") == "lunar":
+                if (
+                    int(ev.get("month", 0)) == info.month
+                    and int(ev.get("day", 0)) == info.day
+                    and bool(ev.get("is_leap", False)) == info.is_leap
+                ):
+                    out.append(ev)
+            elif (int(ev.get("month", 0)), int(ev.get("day", 0))) == (d.month, d.day):
+                out.append(ev)
+        return out
+
+    def upsert_custom_event(self, event: dict, select_date: date | None = None) -> None:
+        ev = self._sanitize_event(event)
+        if ev is None:
+            return
+        ev["enabled"] = True
+        for i, old in enumerate(self.custom_events):
+            if old.get("id") == ev["id"]:
+                self.custom_events[i] = ev
+                break
+        else:
+            self.custom_events.append(ev)
+        self._rebuild_event_rules()
+        self._after_events_changed(select_date)
+
+    def delete_custom_event(self, event_id: str, select_date: date | None = None) -> None:
+        before = len(self.custom_events)
+        self.custom_events = [e for e in self.custom_events if str(e.get("id")) != str(event_id)]
+        if len(self.custom_events) == before:
+            return
+        self._rebuild_event_rules()
+        self._after_events_changed(select_date)
+
+    def set_custom_event_enabled(self, event_id: str, enabled: bool) -> None:
+        changed = False
+        for ev in self.custom_events:
+            if str(ev.get("id")) == str(event_id):
+                if bool(ev.get("enabled", True)) != bool(enabled):
+                    ev["enabled"] = bool(enabled)
+                    changed = True
+                break
+        if not changed:
+            return
+        self._rebuild_event_rules()
+        self._after_events_changed(None)
+
+    def custom_event_years_on(self, ev: dict, d: date) -> int | None:
+        since = ev.get("since")
+        if since in (None, ""):
+            return None
+        try:
+            since_i = int(since)
+            if ev.get("calendar") == "lunar":
+                years = get_lunar_info(d).lunar_year - since_i
+            else:
+                years = d.year - since_i
+            return years if years >= 0 else None
+        except Exception:
+            return None
+
+    def custom_event_message(self, ev: dict, d: date) -> str:
+        msg = str(ev.get("message") or "").strip() or self._default_event_message(ev)
+        years = self.custom_event_years_on(ev, d)
+        try:
+            info = get_lunar_info(d)
+            return msg.format(
+                years=years if years is not None else "",
+                name=str(ev.get("name") or ""),
+                year=d.year,
+                month=d.month,
+                day=d.day,
+                lunar=info.text,
+                term=info.jieqi or "",
+            )
+        except Exception:
+            return msg
+
+    def custom_event_when_text(self, ev: dict) -> str:
+        kind = "生日" if ev.get("kind") == "birthday" else "纪念日"
+        if ev.get("calendar") == "lunar":
+            cal = f"{'农历闰月' if ev.get('is_leap') else '农历'}每年 {int(ev.get('month', 1))} 月 {int(ev.get('day', 1))} 日"
+        else:
+            cal = f"公历每年 {int(ev.get('month', 1))} 月 {int(ev.get('day', 1))} 日"
+        since = ev.get("since")
+        tail = f" · {since} 年起" if since not in (None, "") else ""
+        return f"{kind} · {cal}{tail}"
+
+    def custom_event_next_dates(self, events: list[dict] | None = None, start: date | None = None, horizon: int = 400) -> dict[str, date]:
+        """一次扫描未来 400 天，返回每个自定义日子下一次出现的公历日期。"""
+        evs = list(self.custom_events if events is None else events)
+        need = {str(e.get("id")) for e in evs}
+        out: dict[str, date] = {}
+        if not need:
+            return out
+        base = start or date.today()
+        for offset in range(0, horizon):
+            d = date.fromordinal(base.toordinal() + offset)
+            info = get_lunar_info(d)
+            for ev in evs:
+                eid = str(ev.get("id"))
+                if eid in out:
+                    continue
+                if ev.get("calendar") == "lunar":
+                    hit = (
+                        int(ev.get("month", 0)) == info.month
+                        and int(ev.get("day", 0)) == info.day
+                        and bool(ev.get("is_leap", False)) == info.is_leap
+                    )
+                else:
+                    hit = (int(ev.get("month", 0)), int(ev.get("day", 0))) == (d.month, d.day)
+                if hit:
+                    out[eid] = d
+            if len(out) == len(need):
+                break
+        return out
+
+    def _after_events_changed(self, select_date: date | None = None) -> None:
+        self.save_state()
+        self._year_plans_cache.clear()
+        self._plan_match_cache.clear()
+        if getattr(self.schedule, "_built", False):
+            try:
+                self.schedule.rebuild()
+            except Exception:
+                pass
+        if getattr(self.year_page, "_built", False):
+            if select_date is not None:
+                self.year_page.selected_date = select_date
+            try:
+                self.year_page.rebuild(preserve_scroll=True)
+            except Exception:
+                pass
+        self.refresh_today()
+
     # ---------- data ----------
     def _load_json(self, path: Path):
         try:
@@ -5136,6 +7908,8 @@ class MainWindow(QWidget):
                 "prefs": self.prefs,
                 "onboarded": bool(getattr(self, "onboarded", False)),
                 "preset": getattr(self, "preset_meta", {}) or {},
+                "custom_events": getattr(self, "custom_events", []) or [],
+                "events_seeded": True,
             }
             self.state_path.write_text(
                 json.dumps(data, ensure_ascii=False, indent=2),
@@ -5196,6 +7970,7 @@ class MainWindow(QWidget):
                         size=0,
                         we_entry=entry,
                         workshop_id=wid,
+                        adult=bool(getattr(proj, "adult", False)),
                     )
                 )
         except Exception:
@@ -5225,6 +8000,7 @@ class MainWindow(QWidget):
                         workshop_id=wid,
                         online=True,
                         subscriptions=int(rec.get("subscriptions") or 0),
+                        adult=we.is_adult_content(rec),
                     )
                 )
         except Exception:
@@ -5268,8 +8044,21 @@ class MainWindow(QWidget):
         it = self._by_id.get(item_id)
         return self.bucket_of(it) if it else UNCATEGORIZED_ID
 
+    def adult_filter_on(self) -> bool:
+        return bool(self.prefs.get("filter_adult", True))
+
+    def visible_cards(self) -> list[CardItem]:
+        """当前可见壁纸：开启成人过滤时隐藏所有 18+ 内容。"""
+        if self.adult_filter_on():
+            return [c for c in self.cards if not c.adult]
+        return list(self.cards)
+
     def items_in(self, category_id: str) -> list[CardItem]:
-        lst = [c for c in self.cards if self.bucket_of(c) == category_id]
+        filter_adult = self.adult_filter_on()
+        lst = [
+            c for c in self.cards
+            if self.bucket_of(c) == category_id and not (filter_adult and c.adult)
+        ]
         by_id = {c.id: c for c in lst}
         saved = self.orders.get(category_id, [])
         out: list[CardItem] = []
@@ -5309,17 +8098,22 @@ class MainWindow(QWidget):
 
     def refresh_today(self) -> None:
         try:
-            plan = resolve_day(self.config, self.packs, date.today())
+            today = date.today()
+            plan = resolve_day(self.config, self.packs, today)
             self._last_today = plan
             pack = self.packs.get(plan.pack)
             match = self.pick_wallpaper_for_plan(plan)
+            active_events = [e for e in self.events_on_date(today) if e.get("enabled", True)]
+            multi_msg = ""
+            if len(active_events) >= 2:
+                multi_msg = "；".join(self.custom_event_message(e, today) for e in active_events if self.custom_event_message(e, today))
             if match:
                 title = f"今日：{match.title}"
-                msg = plan.message or (plan.label or "")
+                msg = multi_msg or plan.message or (plan.label or "")
                 thumb = Path(match.file) if match.file and Path(match.file).is_file() else None
             else:
                 title = f"今日：{pack.title if pack else plan.pack}"
-                msg = (plan.message or plan.label or "") + " · 还没装匹配的 WE 壁纸"
+                msg = (multi_msg or plan.message or plan.label or "") + " · 还没装匹配的 WE 壁纸"
                 thumb = None
             self.mini.set_today(title, msg, thumb)
         except Exception:
@@ -5408,9 +8202,38 @@ class MainWindow(QWidget):
         if hasattr(self, "_pref_timer"):
             self._pref_timer.start()
 
+    def set_autostart(self, enabled: bool) -> None:
+        ok = set_autostart_enabled(bool(enabled))
+        self.prefs["autostart"] = bool(enabled) and ok
+        if hasattr(self, "settings_panel"):
+            self.settings_panel.autostart_switch.set_checked_quiet(self.prefs["autostart"])
+        self.save_state()
+        if not ok:
+            self.show_toast("开机自启写入失败，请检查系统权限", 2600)
+        elif enabled:
+            self.show_toast("已开启开机自启：登录后静默启动并隐藏到托盘", 1800)
+        else:
+            self.show_toast("已关闭开机自启", 1800)
+
+    def set_filter_adult(self, enabled: bool) -> None:
+        """成人内容过滤开关：即时重建壁纸库与排期视图，不需要重新扫描。"""
+        enabled = bool(enabled)
+        if bool(self.prefs.get("filter_adult", True)) == enabled:
+            return
+        self.prefs["filter_adult"] = enabled
+        self.save_state()
+        self.library.rebuild()
+        self._reload_plan_views()
+        if enabled:
+            self.show_toast("已开启成人内容过滤：18+ 壁纸不再展示，也不会被随机 / 排期套用", 2600)
+        else:
+            self.show_toast("已关闭成人内容过滤（已确认 18+）", 2200)
+
     def reset_prefs(self) -> None:
         defaults = {
             "transparency": 18, "glow": 85, "blur": 60, "animations": True, "refraction": 100,
+            "autostart": bool(self.prefs.get("autostart", False)),
+            "filter_adult": True,
         }
         self.prefs = dict(defaults)
         APPEARANCE["transparency"] = defaults["transparency"]
@@ -5495,6 +8318,172 @@ class MainWindow(QWidget):
             self._settings_anim = group
         else:
             self._settings_effect.setOpacity(1.0)
+
+    # ---------- 应用内检查更新 ----------
+    def check_updates_manual(self) -> None:
+        try:
+            self.hide_settings_panel(False)
+        except Exception:
+            pass
+        self._check_updates(silent=False)
+
+    def _auto_check_updates(self) -> None:
+        if not self.onboarded or self.game_mode or self.is_mini or self._update_checking or self._update_downloading:
+            return
+        try:
+            if hasattr(self, "stack") and self.stack.index == 3:
+                return
+        except Exception:
+            pass
+        if not self.isVisible():
+            return
+        self._check_updates(silent=True)
+
+    def _check_updates(self, silent: bool = False) -> None:
+        if self._update_checking or self._update_downloading:
+            return
+        self._update_checking = True
+        self._update_manual = not silent
+        if not silent:
+            try:
+                self.settings_panel.set_update_status(f"当前 v{__version__} · 正在连接 GitHub 检查更新…", True)
+            except Exception:
+                pass
+        self.update_controller.check_async()
+
+    def _on_update_checked(self, info: dict) -> None:
+        self._update_checking = False
+        self._update_info = info
+        has = bool(info.get("has_update"))
+        try:
+            if has:
+                self.settings_panel.set_update_status(f"发现新版本 v{info.get('version', '')} · 点「检查更新」查看", False)
+            else:
+                self.settings_panel.set_update_status(f"当前 v{__version__} · 已是最新版本", False)
+        except Exception:
+            pass
+        if has:
+            can_popup = self.isVisible() and not self.is_mini and not self.game_mode and (self._update_manual or self.isActiveWindow())
+            if can_popup:
+                self._show_update_dialog(info)
+            else:
+                try:
+                    self.tray.showMessage(APP_NAME, f"发现新版本 v{info.get('version', '')}，打开设置即可一键更新。", QSystemTrayIcon.Information, 5000)
+                except Exception:
+                    pass
+        elif self._update_manual:
+            self._show_update_dialog(info)
+
+    def _on_update_failed(self, msg: str) -> None:
+        self._update_checking = False
+        try:
+            self.settings_panel.set_update_status(f"当前 v{__version__} · 检查失败，点击重试", False)
+        except Exception:
+            pass
+        if self._update_manual:
+            dlg = self._make_update_dialog()
+            dlg.info = {"has_update": False, "current": __version__, "version": "", "notes": "", "asset": None, "page_url": UPDATE_RELEASE_PAGE}
+            dlg.set_check_error(msg)
+            dlg.show()
+
+    def _make_update_dialog(self) -> UpdateDialog:
+        old = self._update_dialog
+        if old is not None:
+            try:
+                if old.isVisible():
+                    old._downloading = False
+                    old.reject()
+            except Exception:
+                pass
+        dlg = UpdateDialog(self, {"has_update": False, "current": __version__, "version": "", "notes": "", "asset": None, "page_url": UPDATE_RELEASE_PAGE}, manual=True)
+        self._update_dialog = dlg
+        return dlg
+
+    def _show_update_dialog(self, info: dict) -> None:
+        dlg = self._make_update_dialog()
+        dlg.info = info
+        dlg._apply_result()
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def _start_update_download(self, dlg: UpdateDialog) -> None:
+        if self._update_downloading:
+            return
+        info = dlg.info
+        if not info or not info.get("asset"):
+            return
+        self._update_downloading = True
+        dlg.set_downloading()
+        self.update_controller.download_async(info)
+
+    def _on_update_progress(self, done: int, total: int) -> None:
+        dlg = self._update_dialog
+        if dlg is None:
+            return
+        try:
+            if dlg.isVisible():
+                dlg.set_progress(done, total)
+        except Exception:
+            pass
+
+    def _on_update_downloaded(self, result: dict) -> None:
+        self._update_downloading = False
+        dlg = self._update_dialog
+        if dlg is None:
+            return
+        try:
+            dlg.set_verified()
+        except Exception:
+            pass
+        QTimer.singleShot(320, lambda r=result, d=dlg: self._apply_staged_update(r, d))
+
+    def _on_update_download_failed(self, msg: str) -> None:
+        self._update_downloading = False
+        dlg = self._update_dialog
+        if dlg is None:
+            return
+        try:
+            dlg.set_error(msg, can_retry=True)
+        except Exception:
+            pass
+
+    def _apply_staged_update(self, result: dict, dlg: UpdateDialog) -> None:
+        new_exe = Path(result.get("exe") or "")
+        if not getattr(sys, "frozen", False):
+            try:
+                dlg.set_source_mode_notice()
+            except Exception:
+                pass
+            return
+        target = Path(sys.executable)
+        try:
+            self.save_state()
+        except Exception:
+            pass
+        try:
+            script = write_update_script(new_exe, target, os.getpid(), launch=True)
+            launch_update_script(script)
+        except Exception as exc:
+            try:
+                dlg.set_error(f"启动替换脚本失败：{exc}", can_retry=True)
+            except Exception:
+                pass
+            return
+        self._quitting = True
+        try:
+            self.follow_timer.stop()
+            self.we_timer.stop()
+            self.update_interval_timer.stop()
+            if self.tray is not None:
+                self.tray.hide()
+        except Exception:
+            pass
+        try:
+            self.hide()
+        except Exception:
+            pass
+        QTimer.singleShot(160, QApplication.quit)
 
     def hide_settings_panel(self, animate: bool = True) -> None:
         if not hasattr(self, "settings_panel"):
@@ -5676,10 +8665,16 @@ class MainWindow(QWidget):
             plan.label,
             plan.term,
             plan.trigger,
+            self.adult_filter_on(),
         )
         if key in cache:
             return cache[key]
-        pool = [c for c in self.cards if c.we_entry is not None and Path(c.we_entry).exists()]
+        filter_adult = self.adult_filter_on()
+        pool = [
+            c for c in self.cards
+            if c.we_entry is not None and Path(c.we_entry).exists()
+            and not (filter_adult and c.adult)
+        ]
         match: CardItem | None = None
         terms = []
         for raw in (plan.label, plan.term):
@@ -5743,6 +8738,8 @@ class MainWindow(QWidget):
 
     def apply_card_to_wallpaper(self, item: CardItem) -> tuple[bool, str]:
         """让 Wallpaper Engine 真正应用这张壁纸；绝不用封面图冒充。"""
+        if item.adult and self.adult_filter_on():
+            return False, "这张壁纸被标记为成人（18+）内容，已按设置过滤；如确需使用，请在设置中确认关闭过滤"
         if item.online:
             self.open_workshop_item(item)
             return False, f"「{item.title}」还没订阅：已打开 Steam 订阅页，下载完成后再点设为壁纸"
@@ -5781,6 +8778,9 @@ class MainWindow(QWidget):
         item = self.item_by_id(card_id)
         if not item:
             return False
+        if item.adult and self.adult_filter_on():
+            self.show_toast("这张壁纸被标记为成人（18+）内容，已按设置过滤；如确需使用，请在设置中确认关闭过滤", 3600)
+            return False
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
             ok, msg = self.apply_card_to_wallpaper(item)
@@ -5791,9 +8791,10 @@ class MainWindow(QWidget):
 
     def apply_random_wallpaper(self) -> None:
         """随机壁纸：不限节日分类，从库里随机挑一张已安装 / 已上传的壁纸直接换桌面。"""
+        filter_adult = self.adult_filter_on()
         pool = [
             c for c in self.cards
-            if not c.online and (
+            if not c.online and not (filter_adult and c.adult) and (
                 (c.we_entry is not None and Path(c.we_entry).exists())
                 or (c.upload and c.file and Path(c.file).is_file())
             )
@@ -6075,8 +9076,11 @@ class MainWindow(QWidget):
         if getattr(self.year_page, "_built", False):
             self.year_page.refresh_detail()
         pending = len(self.items_in(UNCATEGORIZED_ID))
-        online = sum(1 for c in self.cards if c.online)
-        self.show_toast(f"完成了 · 扫描到 {len(self.cards) - online} 张已装壁纸 + {online} 个冬日工坊推荐，{pending} 张待归类")
+        visible = self.visible_cards()
+        online = sum(1 for c in visible if c.online)
+        hidden_adult = sum(1 for c in self.cards if c.adult) if self.adult_filter_on() else 0
+        suffix = f"，已过滤 {hidden_adult} 张成人（18+）内容" if hidden_adult else ""
+        self.show_toast(f"完成了 · 扫描到 {len(visible) - online} 张已装壁纸 + {online} 个冬日工坊推荐，{pending} 张待归类{suffix}")
 
     def _build_cards_for_rescan(self, uploads: list[CardItem]) -> None:
         self._build_cards()  # reloads packs + workshop + saved uploads
@@ -6125,6 +9129,7 @@ class MainWindow(QWidget):
             w, h, THEME["mode"],
             round(float(APPEARANCE.get("transparency", 0)), 2),
             round(float(APPEARANCE.get("glow", 85)), 2),
+            round(RF(), 3),
         )
         if self._bg_cache_key == key and self._bg_cache_img is not None:
             return self._bg_cache_img
@@ -6187,8 +9192,9 @@ class MainWindow(QWidget):
             p.setBrush(g4)
             p.drawRect(QRectF(0, 0, w, h))
         # 斜向天光带：一条宽而极淡的柔光斜跨上半区，给液态玻璃的边缘折射
-        # 提供可以"弯折"的光线结构；强度随光晕滑杆变化，始终保持克制
-        band_a = int((18 if dark else 66) * bg_a * (0.35 + 0.65 * glow_amt))
+        # 提供可以"弯折"的光线结构；强度随光晕滑杆变化，扁平模式下完全去掉
+        rf = RF()
+        band_a = int((18 if dark else 66) * bg_a * (0.35 + 0.65 * glow_amt) * rf)
         if band_a > 1:
             sky = QLinearGradient(0, 0, w * 0.72, h * 0.62)
             sky.setColorAt(0.0, QColor(255, 255, 255, 0))
@@ -6196,8 +9202,8 @@ class MainWindow(QWidget):
             sky.setColorAt(0.62, QColor(255, 255, 255, int(band_a * 0.45)))
             sky.setColorAt(1.0, QColor(255, 255, 255, 0))
             p.fillRect(QRectF(0, 0, w, h), sky)
-        # 顶部轻薄雾光
-        haze_a = int((15 if dark else 82) * bg_a * (0.45 + 0.55 * glow_amt))
+        # 顶部轻薄雾光：液态模式才有，扁平模式保持干净实色底
+        haze_a = int((15 if dark else 82) * bg_a * (0.45 + 0.55 * glow_amt) * rf)
         haze = QLinearGradient(0, 0, 0, max(1.0, h * 0.30))
         haze.setColorAt(0.0, QColor(255, 255, 255, haze_a))
         haze.setColorAt(1.0, QColor(255, 255, 255, 0))
@@ -6248,6 +9254,9 @@ class MainWindow(QWidget):
     def _layout_handles(self) -> None:
         if not getattr(self, "_handles", None):
             return
+        if self._morph_from is not None or self._morph_to is not None:
+            # 形变动画期间手柄保持隐藏，避免 resizeEvent 把它们重新 show 出来
+            return
         w, h = self.width(), self.height()
         T, C = 6, 9
         geos = {
@@ -6292,7 +9301,7 @@ class MainWindow(QWidget):
         self._resize_begin_was_mini = self.is_mini
 
     def _ghost_rect_for(self, start: QRect, direction: str, dx: int, dy: int) -> QRect:
-        screen = QApplication.primaryScreen().availableGeometry()
+        screen = screen_geo_for(self)
         m = 4
         left, top, right, bottom = start.left(), start.top(), start.right(), start.bottom()
         if "e" in direction:
@@ -6375,7 +9384,7 @@ class MainWindow(QWidget):
                 self._settle_main_after_resize(rect, from_mini=False)
 
     def _fit_main_rect(self, rect: QRect) -> QRect:
-        screen = QApplication.primaryScreen().availableGeometry()
+        screen = screen_geo_for(self, rect.center())
         w = max(MAIN_MIN_W, min(rect.width(), screen.width() - 8))
         h = max(MAIN_MIN_H, min(rect.height(), screen.height() - 8))
         x = max(screen.left() + 4, min(rect.x(), screen.right() - w - 3))
@@ -6443,13 +9452,12 @@ class MainWindow(QWidget):
             self.mini.update()
             self._layout_handles()
             self._update_we_ui()
-            self._note_toggle()
             self.update()
 
         self._animate_geometry(target, finish, 260)
 
     def _settle_mini_after_resize(self, rect: QRect) -> None:
-        screen = QApplication.primaryScreen().availableGeometry()
+        screen = screen_geo_for(self, rect.center())
         we_rect = self._we_window_rect()
         attached = False
         if we_rect is not None:
@@ -6481,6 +9489,7 @@ class MainWindow(QWidget):
             self.mini.update()
             self._layout_handles()
             self._update_we_ui()
+            self._sync_follow_timer()
             self.update()
 
         self._animate_geometry(target, finish, 210)
@@ -6509,7 +9518,24 @@ class MainWindow(QWidget):
         except Exception:
             wins = []
         if wins:
-            self._we_hwnd = wins[0][0]
+            # Wallpaper Engine 可能同时有多个可见顶层窗口，选面积最大的主窗口；
+            # 不能盲取 wins[0]，否则窗口移到副屏 / 存在隐藏辅助窗口时会跟错或丢掉跟随。
+            best_hwnd = None
+            best_area = -1
+            for item in wins:
+                try:
+                    hwnd = int(item[0])
+                except Exception:
+                    continue
+                rect = self._win_rect_of(hwnd)
+                if rect is None:
+                    continue
+                area = rect.width() * rect.height()
+                if area > best_area:
+                    best_area = area
+                    best_hwnd = hwnd
+            if best_hwnd is not None:
+                self._we_hwnd = best_hwnd
         else:
             hwnd = self._we_hwnd
             if hwnd:
@@ -6533,7 +9559,7 @@ class MainWindow(QWidget):
 
     def _dock_rect(self, we_rect: QRect, side: str | None = None, dy: int | None = None) -> QRect:
         """按吸附侧边与纵向偏移计算缩小版位置：支持贴着 WE 的最上 / 中间 / 最下方跟随。"""
-        screen = QApplication.primaryScreen().availableGeometry()
+        screen = screen_geo_for_rect(we_rect, self)
         side = side or getattr(self, "_dock_side", "right")
         if dy is None:
             dy = getattr(self, "_dock_dy", None)
@@ -6569,15 +9595,14 @@ class MainWindow(QWidget):
 
     def _mini_target_rect(self) -> QRect:
         we_rect = self._we_window_rect()
-        screen = QApplication.primaryScreen().availableGeometry()
+        geo = self.geometry()
+        screen = screen_geo_for_rect(geo, self)
         if we_rect is not None:
-            geo = self.geometry()
             # 从主界面缩小时：自动吸附到离主界面最近的一侧，默认垂直居中
             self._dock_side = "left" if geo.center().x() < we_rect.center().x() else "right"
             self._dock_dy = (we_rect.height() - MINI_H) // 2
             return self._dock_rect(we_rect)
         # 没有 WE 窗口：原地缩小（围绕当前窗口中心），不再强制跳到屏幕右下角
-        geo = self.geometry()
         x = geo.center().x() - MINI_W // 2
         y = geo.center().y() - MINI_H // 2
         x = max(screen.left() + 8, min(x, screen.right() - MINI_W - 8))
@@ -6626,23 +9651,6 @@ class MainWindow(QWidget):
         self._anim = anim
         anim.start()
 
-    def _draw_morph_cover(self, p: QPainter, pix: QPixmap | None, area: QRectF, src_size: QSize | None, opacity: float = 1.0) -> None:
-        """缩放过渡：用清晰快照按 cover 方式铺满当前窗口，只做等比缩放与裁切，
-        不再用高度模糊底图糊成一团；交叉淡入时也保持边缘清晰。"""
-        if pix is None or pix.isNull() or opacity <= 0.004:
-            return
-        if src_size is None or not src_size.isValid() or src_size.width() <= 0 or src_size.height() <= 0:
-            dpr = pix.devicePixelRatio() or 1.0
-            sw, sh = pix.width() / dpr, pix.height() / dpr
-        else:
-            sw, sh = float(src_size.width()), float(src_size.height())
-        w, h = max(1.0, area.width()), max(1.0, area.height())
-        scale = max(w / sw, h / sh)
-        dw, dh = sw * scale, sh * scale
-        x = area.left() + (w - dw) / 2.0
-        y = area.top() + (h - dh) / 2.0
-        draw_pix_fill(p, pix, QRectF(x, y, dw, dh), opacity)
-
     def _render_mini_shot(self) -> QPixmap:
         """把缩小版界面离屏渲染成一张带圆角底色的快照。"""
         mini = self.mini
@@ -6651,6 +9659,8 @@ class MainWindow(QWidget):
         body_lay.removeWidget(mini)
         mini.setParent(self)
         mini.setGeometry(0, 0, MINI_W, MINI_H)
+        # 只做离屏渲染，绝不真的显示在屏幕上，避免缩小时主窗口左上角闪一下缩小版
+        mini.setAttribute(Qt.WA_DontShowOnScreen, True)
         mini.show()
         mini.ensurePolished()
         if mini.layout() is not None:
@@ -6677,166 +9687,324 @@ class MainWindow(QWidget):
         p.drawPath(path)
         p.end()
         mini.hide()
+        mini.setAttribute(Qt.WA_DontShowOnScreen, False)
         mini.setParent(body)
         body_lay.addWidget(mini)
         mini.hide()
         return pm
 
+    def _ensure_overlay(self) -> MorphOverlay:
+        if self._overlay is None:
+            self._overlay = MorphOverlay()
+        return self._overlay
+
+    def _end_transition(self) -> None:
+        """解除动画锁（过渡层与真窗口的可见性切换必须同帧完成，见 shrink / expand）。"""
+        self._transition_active = False
+
+    def _hide_overlay_when_presented(self, overlay: "MorphOverlay | None", done) -> None:
+        """真窗口已经在蒙版下面垫好：通常此刻已经 exposed，直接撤蒙版。
+        若极少数机器还没上屏，就每 1ms 检查一次（最多 60ms），绝不让真窗口先露出来。"""
+        def is_ready() -> bool:
+            try:
+                wh = self.windowHandle()
+                return bool(wh is not None and wh.isExposed())
+            except Exception:
+                return True
+
+        def reveal() -> None:
+            try:
+                if overlay is not None:
+                    overlay.hide()
+            finally:
+                done()
+
+        if is_ready():
+            reveal()
+            return
+        deadline = time.monotonic() + 0.06
+
+        def poll() -> None:
+            if is_ready() or time.monotonic() >= deadline:
+                reveal()
+            else:
+                QTimer.singleShot(1, poll)
+
+        poll()
+
+    def _begin_after_overlay_painted(self, overlay: "MorphOverlay", begin, timeout: float = 0.12) -> None:
+        """等过渡层把第一帧（旧界面快照）真正画出来、窗口 exposed 之后，再隐藏真窗口。
+
+        这是防「缩小时闪一下」的关键：show() 之后第一次 expose / paint 是异步的，
+        如果在它还没画出来之前就 hide() 真窗口，桌面上会出现一两帧空白；
+        这里让真窗口先垫在下面，等蒙版真的上屏了再在蒙版后面准备新界面。
+        """
+        started = {"v": False}
+        deadline = time.monotonic() + timeout
+
+        def go() -> None:
+            if started["v"]:
+                return
+            started["v"] = True
+            try:
+                begin()
+            except Exception:
+                pass
+
+        def ready() -> bool:
+            try:
+                wh = overlay.windowHandle()
+                return int(getattr(overlay, "_paint_count", 0)) > 0 and bool(wh is not None and wh.isExposed())
+            except Exception:
+                return False
+
+        def poll() -> None:
+            if started["v"]:
+                return
+            try:
+                if ready() or time.monotonic() >= deadline:
+                    go()
+                else:
+                    QTimer.singleShot(1, poll)
+            except Exception:
+                go()
+
+        if ready():
+            go()
+        else:
+            QTimer.singleShot(0, poll)
+
     def shrink_to_mini(self, auto: bool = False) -> None:
-        if self.is_mini:
+        if self.is_mini or self._transition_active:
             return
         if hasattr(self, "settings_panel") and self.settings_panel.isVisible():
             self.hide_settings_panel()
-        # 先抓当前主界面快照：缩放期间只画这张图，不再重排几百张卡片
+        # 1) 点击瞬间抓一帧旧界面并立刻把蒙版盖上去：第一帧和点击前像素一致，没有等待感
         shot = self.grab()
-        from_size = QSize(self.width(), self.height())
-        self._normal_geo = self.geometry()
-        self.is_mini = True
-        if not auto:
-            self._note_toggle()
-        self.detached_by_user = False
+        from_geo = QRect(self.geometry())
+        self._normal_geo = from_geo
         target = self._mini_target_rect()
-        self.mini_attached = self._we_window_rect() is not None
-        self.refresh_today()
-        self._update_we_ui()
-        mini_shot = self._render_mini_shot()
-        self.topbar.hide()
-        self.stack.hide()
-        self.mini.hide()
-        self.grip.hide()
-        for hw in self._handles.values():
-            hw.hide()
-        if self.toast_frame.isVisible():
-            self._hide_toast(False)
-        self.setMinimumSize(0, 0)
-        self.setMaximumSize(16777215, 16777215)
-        self._morph_from = shot
-        self._morph_to = mini_shot
-        self._morph_from_size = from_size
-        self._morph_to_size = QSize(MINI_W, MINI_H)
-        self._morph_expanding = False
-        self._morph_t = 0.0
-        self._morph_lin = 0.0
-        self.update()
+        union = from_geo.united(target).adjusted(-2, -2, 2, 2)
+        animated = bool(APPEARANCE.get("animations", True))
+        duration = 180 if animated else 1
+        overlay = self._ensure_overlay()
+        overlay.configure(union, shot, None, from_geo, target, expanding=False, ms=duration)
+        self._transition_active = True
+        overlay.show_frozen()
 
-        def done() -> None:
-            self._morph_from = None
-            self._morph_to = None
-            self._morph_from_size = QSize()
-            self._morph_to_size = QSize()
-            self.setGeometry(target)
-            self.setFixedSize(MINI_W, MINI_H)
-            self.mini.show()
-            self.mini.refresh_clock()
-            self.mini.update()
-            self._layout_handles()
-            self._update_we_ui()
-            self.update()
+        def reveal_real() -> None:
+            try:
+                self.show()
+                self.raise_()
+                self._sync_follow_timer()
+                self.update()
+            except Exception:
+                pass
 
-        self._animate_geometry(target, done, 230)
+        def show_real_under_mask() -> None:
+            # 此时蒙版快照已切成缩小版且面积略大于真窗口：先把清晰的新快照同步顶上屏幕
+            # （硬切不被阻塞），再把「亮出真窗口」放到下一轮事件里做——show() 本身要
+            # 20~40ms，如果同步做会把硬切那一帧卡住；现在它被藏在蒙版后面。
+            try:
+                ov = self._overlay
+                if ov is not None:
+                    ov.repaint()
+            except Exception:
+                pass
+            QTimer.singleShot(0, reveal_real)
+
+        def finish_overlay() -> None:
+            self._hide_overlay_when_presented(self._overlay, self._end_transition)
+
+        def prepare_hidden() -> None:
+            try:
+                # 蒙版已经盖住旧窗口：同一轮事件里立刻隐藏真窗口，避免半透明层叠在真窗口上压暗；
+                # 在底层一次性完成缩小态的数据刷新、离屏渲染与几何切换。
+                self.hide()
+                self.topbar.hide()
+                self.stack.hide()
+                self.mini.hide()
+                self.grip.hide()
+                for hw in self._handles.values():
+                    hw.hide()
+                self.is_mini = True
+                self.detached_by_user = False
+                self.mini_attached = self._we_window_rect() is not None
+                # 缩小是用户高频操作：今天的安排平时已由启动 / 跨天定时器刷新好，
+                # 这里只在真的跨天或还没算过时重算，避免每次缩小多花 ~25ms 重新匹配壁纸。
+                if self._last_today is None or getattr(self._last_today, "date", None) != date.today():
+                    self.refresh_today()
+                self._update_we_ui()
+                mini_shot = self._render_mini_shot()
+                if self.toast_frame.isVisible():
+                    self._hide_toast(False)
+                self.setMinimumSize(0, 0)
+                self.setMaximumSize(16777215, 16777215)
+                self.setGeometry(target)
+                self.setFixedSize(MINI_W, MINI_H)
+                self.mini.show()
+                self.mini.raise_()
+                self.mini.refresh_clock()
+                self._layout_handles()
+                self._update_we_ui()
+                self._sync_follow_timer()
+                self.update()
+                overlay.set_target(mini_shot, QSize(MINI_W, MINI_H))
+            except Exception:
+                # 兜底：任何异常都不让窗口卡在隐藏状态
+                try:
+                    overlay.stop_anim()
+                    overlay.hide()
+                except Exception:
+                    pass
+                self._transition_active = False
+                self.is_mini = True
+                self.setGeometry(target)
+                self.setFixedSize(MINI_W, MINI_H)
+                self.mini.show()
+                self.show()
+                self._sync_follow_timer()
+                return
+
+        def begin_anim() -> None:
+            overlay.start_anim(finish_overlay, on_switch=show_real_under_mask)
+            prepare_hidden()
+
+        # 蒙版第一帧上屏后，才在它下面隐藏主窗口并准备缩小版；缩小时不会再露桌面。
+        self._begin_after_overlay_painted(overlay, begin_anim)
 
     def expand_from_mini(self) -> None:
-        if not self.is_mini:
+        if not self.is_mini or self._transition_active:
             return
+        start_geo = QRect(self.geometry())
         mini_shot = self.grab()
-        start_rect = self.geometry()
-        screen = QApplication.primaryScreen().availableGeometry()
-        if self._normal_geo and self._normal_geo.isValid():
-            target = self._normal_geo
+        # 放大目标必须跟随「缩小版当前所在的显示器」：WE 移到副屏、缩小版贴过去后，
+        # 点放大也应该在副屏展开；不能拿旧主屏的 _normal_geo 把窗口拽回主屏。
+        screen = screen_geo_for_rect(start_geo, self)
+        if not screen.contains(start_geo.center()):
+            screen = screen_geo_for(self, start_geo.center())
+        normal = QRect(self._normal_geo) if (self._normal_geo and self._normal_geo.isValid()) else None
+        if normal is not None and screen.contains(normal.center()):
+            w, h = normal.width(), normal.height()
+            x, y = normal.x(), normal.y()
         else:
-            w = min(MAIN_W, max(960, screen.width() - 80))
-            h = min(MAIN_H, max(620, screen.height() - 80))
-            target = QRect(screen.x() + (screen.width() - w) // 2, screen.y() + (screen.height() - h) // 2, w, h)
-        target = target.intersected(screen)
-        if target.width() < MAIN_MIN_W or target.height() < MAIN_MIN_H:
-            target = QRect(target.x(), target.y(), max(target.width(), MAIN_MIN_W), max(target.height(), MAIN_MIN_H))
+            if normal is not None:
+                w, h = normal.width(), normal.height()
+            else:
+                w = min(MAIN_W, max(960, screen.width() - 80))
+                h = min(MAIN_H, max(620, screen.height() - 80))
+            w = min(w, screen.width())
+            h = min(h, screen.height())
+            if screen.width() >= MAIN_MIN_W:
+                w = max(w, MAIN_MIN_W)
+            if screen.height() >= MAIN_MIN_H:
+                h = max(h, MAIN_MIN_H)
+            x = screen.x() + (screen.width() - w) // 2
+            y = screen.y() + (screen.height() - h) // 2
+        w = min(w, screen.width())
+        h = min(h, screen.height())
+        x = max(screen.left(), min(x, screen.right() - w + 1))
+        y = max(screen.top(), min(y, screen.bottom() - h + 1))
+        target = QRect(x, y, w, h)
 
-        # 隐藏状态下在目标尺寸完成布局，离屏渲染一张清晰的主界面快照
-        self.hide()
-        self.mini.hide()
-        for hw in self._handles.values():
-            hw.hide()
-        self.setMinimumSize(0, 0)
-        self.setMaximumSize(16777215, 16777215)
-        self.is_mini = False
-        self.mini_attached = False
-        self.setGeometry(target)
-        self.topbar.setGeometry(0, 0, target.width(), TOPBAR_H)
-        self.topbar.show()
-        self.stack.show()
-        self._update_we_ui()
-        self.ensurePolished()
-        lay = self.layout()
-        if lay is not None:
-            lay.activate()
-        app = QApplication.instance()
-        if app is not None:
-            app.processEvents(QEventLoop.ExcludeUserInputEvents)
-        dpr = self.devicePixelRatioF() or 1.0
-        main_pix = QPixmap(max(1, int(target.width() * dpr)), max(1, int(target.height() * dpr)))
-        main_pix.setDevicePixelRatio(dpr)
-        main_pix.fill(Qt.transparent)
-        pp = QPainter(main_pix)
-        self.render(pp, QPoint(0, 0))
-        pp.end()
+        # 放大时蒙版会先放到目标约 1.028 倍再回落：过渡层外框也留出这几像素余量，
+        # 让略大一圈的圆角完整显示，而不是在旧窗口边界处被硬切成直边。
+        pad = int(target.width() * 0.028 / 2.0) + 4
+        union = start_geo.united(target.adjusted(-pad, -pad, pad, pad)).adjusted(-2, -2, 2, 2)
+        animated = bool(APPEARANCE.get("animations", True))
+        duration = 190 if animated else 1
+        overlay = self._ensure_overlay()
+        overlay.configure(union, mini_shot, None, start_geo, target, expanding=True, ms=duration)
+        self._transition_active = True
+        overlay.show_frozen()
 
-        # 动画期间只显示两张快照交叉过渡：缩小版 → 放大后的主界面
-        self.topbar.hide()
-        self.stack.hide()
-        self.grip.hide()
-        self.mini.hide()
-        for hw in self._handles.values():
-            hw.hide()
-        self.setGeometry(start_rect)
-        self._morph_from = mini_shot
-        self._morph_to = main_pix
-        self._morph_from_size = QSize(start_rect.width(), start_rect.height())
-        self._morph_to_size = QSize(target.width(), target.height())
-        self._morph_expanding = True
-        self._morph_t = 0.0
-        self._morph_lin = 0.0
-        self.show()
-        self.raise_()
-        self.update()
+        def reveal_real() -> None:
+            try:
+                self.show()
+                self.raise_()
+                self._layout_handles()
+                self.update()
+            except Exception:
+                pass
 
-        def done() -> None:
-            self._morph_from = None
-            self._morph_to = None
-            self._morph_from_size = QSize()
-            self._morph_to_size = QSize()
-            self.setGeometry(target)
-            self.is_mini = False
-            self._note_toggle()
-            self.mini_attached = False
-            self.setMinimumSize(MAIN_MIN_W, MAIN_MIN_H)
-            self.topbar.setGeometry(0, 0, target.width(), TOPBAR_H)
-            self.topbar.show()
-            self.topbar.raise_()
-            self.stack.show()
-            self._layout_handles()
-            self._normal_geo = QRect(target)
-            self._update_we_ui()
-            self.update()
-            self.activate_window_safe()
-            self.notify_glass()
-            QTimer.singleShot(40, self.notify_glass)
-            if not self.schedule._built or not self.year_page._built:
-                QTimer.singleShot(450, self._prebuild_pages)
+        def show_real_under_mask() -> None:
+            # 同缩小时：先同步把蒙版硬切成清晰的新主界面快照（1.028 倍），让用户立刻
+            # 看到新界面；亮出真窗口（show 要 30ms 左右）放到下一轮事件，藏在蒙版下面，
+            # 不会卡住硬切，也不会提前露空窗。
+            try:
+                ov = self._overlay
+                if ov is not None:
+                    ov.repaint()
+            except Exception:
+                pass
+            QTimer.singleShot(0, reveal_real)
 
-        self._animate_geometry(target, done, 250)
+        def finish_overlay() -> None:
+            def after_shown() -> None:
+                self._transition_active = False
+                self.activate_window_safe()
+                self.notify_glass()
+                QTimer.singleShot(40, self.notify_glass)
+                if not self.schedule._built or not self.year_page._built:
+                    QTimer.singleShot(450, self._prebuild_pages)
 
-    def _note_toggle(self) -> None:
-        now = time.time()
-        self._toggle_times = [t for t in self._toggle_times if now - t <= 60.0]
-        self._toggle_times.append(now)
-        if len(self._toggle_times) >= 10 and now - self._egg_shown_at > 60.0:
-            self._toggle_times.clear()
-            self._egg_shown_at = now
-            QTimer.singleShot(120, self._show_egg)
+            self._hide_overlay_when_presented(self._overlay, after_shown)
 
-    def _show_egg(self) -> None:
-        dlg = EggDialog(self)
-        dlg.exec()
+        def prepare_hidden() -> None:
+            try:
+                # 蒙版已经显示小面板快照：同一轮事件里立刻隐藏真窗口（避免叠暗），
+                # 在底层按目标尺寸完成布局与整窗渲染，供蒙版硬切使用。
+                self.hide()
+                self.mini.hide()
+                for hw in self._handles.values():
+                    hw.hide()
+                self.setMinimumSize(0, 0)
+                self.setMaximumSize(16777215, 16777215)
+                self.is_mini = False
+                self.mini_attached = False
+                self._normal_geo = QRect(target)
+                self._sync_follow_timer()
+                self.setGeometry(target)
+                self.topbar.setGeometry(0, 0, target.width(), TOPBAR_H)
+                self.topbar.show()
+                self.stack.show()
+                self._update_we_ui()
+                self.ensurePolished()
+                lay = self.layout()
+                if lay is not None:
+                    lay.activate()
+                app = QApplication.instance()
+                if app is not None:
+                    app.processEvents(QEventLoop.ExcludeUserInputEvents)
+                dpr = self.devicePixelRatioF() or 1.0
+                main_pix = QPixmap(max(1, int(target.width() * dpr)), max(1, int(target.height() * dpr)))
+                main_pix.setDevicePixelRatio(dpr)
+                main_pix.fill(Qt.transparent)
+                pp = QPainter(main_pix)
+                self.render(pp, QPoint(0, 0))
+                pp.end()
+                overlay.set_target(main_pix, QSize(target.width(), target.height()))
+                self.update()
+            except Exception:
+                # 兜底：任何异常都不让窗口卡在隐藏状态
+                try:
+                    overlay.stop_anim()
+                    overlay.hide()
+                except Exception:
+                    pass
+                self._transition_active = False
+                self.is_mini = False
+                self.topbar.show()
+                self.stack.show()
+                self.show()
+                return
+
+        def begin_anim() -> None:
+            overlay.start_anim(finish_overlay, on_switch=show_real_under_mask)
+            prepare_hidden()
+
+        # 同理：小面板快照先真正盖住迷你窗口，再在下面重建主界面。
+        self._begin_after_overlay_painted(overlay, begin_anim)
 
     def start_mini_drag(self) -> None:
         if not self.is_mini:
@@ -6893,7 +10061,7 @@ class MainWindow(QWidget):
                     push.translate(-14, 0)
             else:
                 push.translate(0, -10)
-            screen = QApplication.primaryScreen().availableGeometry()
+            screen = screen_geo_for(self, push.center())
             push.setX(max(screen.left() + 8, min(push.x(), screen.right() - MINI_W - 8)))
             push.setY(max(screen.top() + 8, min(push.y(), screen.bottom() - MINI_H - 8)))
             self._animate_geometry(push, lambda: self._animate_geometry(cur, lambda: self.update(), 160), 110)
@@ -6918,7 +10086,7 @@ class MainWindow(QWidget):
             self.update()
 
     def _follow_we_rect(self, we_rect: QRect) -> None:
-        if not self.is_mini or not self.mini_attached or self.detached_by_user:
+        if not self.is_mini or not self.mini_attached or self.detached_by_user or self._transition_active:
             return
         target = self._dock_rect(we_rect)
         if self.geometry() != target:
@@ -6933,11 +10101,25 @@ class MainWindow(QWidget):
             return
         self._follow_we_rect(we_rect)
 
+    def _sync_follow_timer(self) -> None:
+        """16ms 高频跟随只在「缩小态 + 已贴合 + 未脱离 + 非游戏模式 + 窗口可见」时运行，其余情况停表零空转。"""
+        active = (
+            self.is_mini and self.mini_attached and not self.detached_by_user
+            and not self.game_mode and self.isVisible() and not self.isMinimized()
+        )
+        if active:
+            if not self.follow_timer.isActive():
+                self.follow_timer.start()
+        else:
+            self.follow_timer.stop()
+
     def _follow_tick(self) -> None:
         """16ms 高频跟随：只读缓存句柄的窗口矩形，不枚举进程/窗口，拖动 WE 时也保持贴住。"""
         if not self.is_mini or not self.mini_attached or self.detached_by_user or self.game_mode:
             return
         if self._mini_dragging or self._resize_dir or self._ghost_active or self._anim is not None:
+            return
+        if self._transition_active:
             return
         hwnd = self._we_hwnd
         if not hwnd:
@@ -6948,7 +10130,7 @@ class MainWindow(QWidget):
         self._follow_we_rect(rect)
 
     def _tick_we(self) -> None:
-        if self.game_mode:
+        if self.game_mode or self._transition_active:
             return
         try:
             running = we.is_wallpaper_engine_running()
@@ -6981,6 +10163,7 @@ class MainWindow(QWidget):
             and self.isVisible()
             and not self.isMinimized()
             and self._anim is None
+            and not self._transition_active
             and not self._ghost_active
             and not self._resize_dir
             and not getattr(self, "_mini_arg", False)
@@ -6989,6 +10172,38 @@ class MainWindow(QWidget):
             self._auto_shrunk_for_we = True
             self.shrink_to_mini(auto=True)
         self._update_we_ui()
+        self._sync_follow_timer()
+
+    def _on_screens_changed(self, *args) -> None:
+        QTimer.singleShot(60, self._relayout_after_screen_change)
+
+    def _relayout_after_screen_change(self) -> None:
+        try:
+            if self._transition_active:
+                return
+            if self.is_mini and self.mini_attached and not self.detached_by_user:
+                rect = self._we_window_rect()
+                if rect is not None:
+                    self._follow_we_rect(rect)
+                    return
+            if self.is_mini:
+                g = self.frameGeometry()
+                if any(s.geometry().intersects(g) for s in QApplication.screens()):
+                    return
+                scr = screen_geo_for(self, g.center())
+                x = max(scr.left() + 8, min(g.x(), scr.right() - MINI_W - 8))
+                y = max(scr.top() + 8, min(g.y(), scr.bottom() - MINI_H - 8))
+                self.setGeometry(x, y, MINI_W, MINI_H)
+            elif self.isVisible():
+                g = self.frameGeometry()
+                if any(s.geometry().intersects(g) for s in QApplication.screens()):
+                    return
+                scr = screen_geo_for_rect(g, self)
+                w = min(g.width(), scr.width())
+                h = min(g.height(), scr.height())
+                self.setGeometry(scr.x() + (scr.width() - w) // 2, scr.y() + (scr.height() - h) // 2, w, h)
+        except Exception:
+            pass
 
     def activate_window_safe(self) -> None:
         try:
@@ -7025,14 +10240,22 @@ class MainWindow(QWidget):
         act_show.triggered.connect(self.exit_game_mode)
         act_game = QAction("游戏模式", self)
         act_game.triggered.connect(self.enter_game_mode)
+        act_update = QAction("检查更新…", self)
+        act_update.triggered.connect(self._tray_check_updates)
         act_quit = QAction("退出", self)
         act_quit.triggered.connect(self._quit)
         menu.addAction(act_show)
         menu.addAction(act_game)
+        menu.addAction(act_update)
         menu.addSeparator()
         menu.addAction(act_quit)
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(self._tray_activated)
+
+    def _tray_check_updates(self) -> None:
+        if self.game_mode or not self.isVisible():
+            self.exit_game_mode()
+        QTimer.singleShot(300, self.check_updates_manual)
 
     def _tray_activated(self, reason) -> None:
         if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
@@ -7044,6 +10267,7 @@ class MainWindow(QWidget):
         self.game_mode = True
         self.clock_timer.setInterval(30000)
         self.we_timer.stop()
+        self.follow_timer.stop()
         self.hide()
         if QSystemTrayIcon.isSystemTrayAvailable():
             self.tray.showMessage(
@@ -7057,6 +10281,7 @@ class MainWindow(QWidget):
         self.game_mode = False
         self.clock_timer.setInterval(1000)
         self.we_timer.start()
+        self._sync_follow_timer()
         if not self.isVisible():
             self.show()
         if self.is_mini:
@@ -7068,6 +10293,8 @@ class MainWindow(QWidget):
         self._tick_we()
 
     def _quit(self) -> None:
+        self._quitting = True
+        self.save_state()
         self.tray.hide()
         QApplication.quit()
 
@@ -7355,41 +10582,6 @@ class MainWindow(QWidget):
         if self._ghost_active:
             self._paint_ghost(p)
             return
-        # 缩放动画期间：只绘制缓存的界面快照，不重排/重绘子控件，保证 60fps 顺滑
-        if self._morph_from is not None or self._morph_to is not None:
-            p.setRenderHint(QPainter.SmoothPixmapTransform, True)
-            eased = max(0.0, min(1.0, self._morph_t))
-            radius = 20.0 + 2.0 * eased if self._morph_expanding else 22.0 - 2.0 * eased
-            path = QPainterPath()
-            path.addRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
-            p.setClipPath(path)
-            area = QRectF(0, 0, self.width(), self.height())
-            lin = max(0.0, min(1.0, self._morph_lin))
-
-            def _ss(x: float, a: float, b: float) -> float:
-                t = max(0.0, min(1.0, (x - a) / max(1e-6, b - a)))
-                return t * t * (3.0 - 2.0 * t)
-
-            # 清晰快照的液态形变：等比缩放 + 圆角裁切 + 短交叉淡化，全程不糊成重影
-            if self._morph_expanding:
-                # 放大：主界面快照始终清晰垫底，缩小版只在最开始极短地淡出
-                self._draw_morph_cover(p, self._morph_to, area, self._morph_to_size, 1.0)
-                from_a = 1.0 - _ss(lin, 0.0, 0.16)
-                if from_a > 0.004:
-                    self._draw_morph_cover(p, self._morph_from, area, self._morph_from_size, from_a)
-            else:
-                # 缩小：先让主界面快照清晰等比缩小，尺寸基本到位后再快速切到缩小版
-                self._draw_morph_cover(p, self._morph_from, area, self._morph_from_size, 1.0)
-                to_a = _ss(lin, 0.80, 0.995)
-                if to_a > 0.004:
-                    self._draw_morph_cover(p, self._morph_to, area, self._morph_to_size, to_a)
-            p.setClipping(False)
-            pen = QPen(P()["border"])
-            pen.setWidthF(1.1)
-            p.setPen(pen)
-            p.setBrush(Qt.NoBrush)
-            p.drawPath(path)
-            return
 
         pal = P()
         rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
@@ -7424,18 +10616,39 @@ class MainWindow(QWidget):
         else:
             event.ignore()
 
+    def _enter_tray_mode(self, silent: bool = False) -> None:
+        """隐藏到托盘并进入低功耗后台：停 WE 轮询与高频跟随，时钟降到每分钟一次（仍会跨天刷新今日安排）。"""
+        self.hide()
+        self.we_timer.stop()
+        self.follow_timer.stop()
+        self.clock_timer.setInterval(60000)
+        if not silent and not self._tray_hint_shown and QSystemTrayIcon.isSystemTrayAvailable():
+            self._tray_hint_shown = True
+            self.tray.showMessage(
+                "壁纸日历已最小化到托盘",
+                "程序仍在后台低功耗运行，点托盘图标重新打开；右键托盘图标可退出。",
+                QSystemTrayIcon.Information,
+                3500,
+            )
+
     def closeEvent(self, event) -> None:
         self.save_state()
-        if self.tray.isVisible():
-            self.tray.hide()
-        event.accept()
-        QApplication.quit()
+        if self._quitting or not self.tray.isVisible():
+            if self.tray.isVisible():
+                self.tray.hide()
+            event.accept()
+            QApplication.quit()
+            return
+        # 关闭窗口 = 收进托盘常驻；真正退出走托盘菜单「退出」
+        event.ignore()
+        self._enter_tray_mode()
 
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv if argv is None else argv)
     screenshot = None
     mini = "--mini" in argv
+    autostart = "--autostart" in argv
     if "--screenshot" in argv:
         i = argv.index("--screenshot")
         if i + 1 < len(argv):
@@ -7446,8 +10659,12 @@ def main(argv: list[str] | None = None) -> int:
     app.setWindowIcon(app_icon())
     app.setFont(font(12))
     base = resource_root()
-    win = MainWindow(base, screenshot_arg=screenshot, mini_arg=mini)
-    win.show()
+    win = MainWindow(base, screenshot_arg=screenshot, mini_arg=mini, autostart_arg=autostart)
+    if autostart and not screenshot:
+        # 开机自启：不弹窗口，直接隐藏到托盘低功耗运行
+        win._enter_tray_mode(silent=True)
+    else:
+        win.show()
     return app.exec()
 
 

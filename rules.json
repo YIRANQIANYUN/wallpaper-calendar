@@ -37,24 +37,19 @@
     },
     {
       "name": "圣诞季",
-      "range": "12-20..12-26",
+      "range": "12-23..12-26",
       "pack": "christmas",
       "priority": 20,
-      "message": "圣诞季到了，桌面先替你换上节日气氛。"
-    },
-    {
-      "name": "圣诞节",
-      "date": "12-25",
-      "pack": "christmas",
-      "priority": 100,
-      "message": "圣诞快乐，今晚桌面下雪了。"
+      "rotate": true,
+      "message": "圣诞季到了，这四天每天换一张圣诞壁纸。"
     },
     {
       "name": "元旦",
-      "date": "01-01",
+      "range": "12-31..01-01",
       "pack": "festival",
       "priority": 90,
-      "message": "新年快乐，新一年的壁纸日历开始了。"
+      "rotate": true,
+      "message": "跨年啦，换上烟花庆典壁纸迎接新年。"
     },
     {
       "name": "情人节",
@@ -65,10 +60,11 @@
     },
     {
       "name": "国庆节",
-      "date": "10-01",
+      "range": "10-01..10-07",
       "pack": "festival",
       "priority": 85,
-      "message": "国庆快乐。"
+      "rotate": true,
+      "message": "国庆七天假期，每天换一张红彤彤的节日壁纸。"
     },
     {
       "name": "春节",
