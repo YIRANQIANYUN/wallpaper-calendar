@@ -107,6 +107,7 @@ from . import wallpaper_engine as we
 from . import workshop_catalog as wc
 from .classify import CATEGORIES, UNCATEGORIZED_ID, UNCATEGORIZED_TITLE, classify_text
 from .calendar_cn import get_lunar_info
+from .holiday_egg import HolidayEgg, egg_for_date
 from .packs import Pack, load_packs
 from .planner import build_year_plan, iter_changes
 from .rules import DayPlan, load_config, parse_rule, resolve_day
@@ -142,6 +143,17 @@ PROJECT_URL = "https://github.com/YIRANQIANYUN/wallpaper-calendar"
 UPDATE_REPO = "YIRANQIANYUN/wallpaper-calendar"
 UPDATE_API_URL = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
 UPDATE_RELEASE_PAGE = f"https://github.com/{UPDATE_REPO}/releases/latest"
+
+
+def app_today() -> date:
+    """当前日期。仅测试 / 演示时可用环境变量模拟某一天，正常启动不受影响。"""
+    raw = os.environ.get("WALLPAPER_CALENDAR_DEMO_DATE", "").strip()
+    if raw:
+        try:
+            return date.fromisoformat(raw)
+        except ValueError:
+            pass
+    return date.today()
 
 
 def parse_version(text) -> tuple[int, ...]:
@@ -3193,7 +3205,7 @@ class SchedulePage(QWidget):
         header = QHBoxLayout()
         left = QVBoxLayout()
         left.setSpacing(2)
-        k = QLabel("SCHEDULE · 2027")
+        k = QLabel(f"SCHEDULE · {app_today().year}")
         k.setProperty("role", "kicker")
         t = QLabel("日历排期：到什么日子，换什么壁纸")
         t.setProperty("role", "pageTitle")
@@ -3213,7 +3225,7 @@ class SchedulePage(QWidget):
         stats_row = QHBoxLayout(stats_wrap)
         stats_row.setContentsMargins(0, 0, 0, 0)
         stats_row.setSpacing(12)
-        self.stat_special = StatCard("2027 年特殊日")
+        self.stat_special = StatCard(f"{app_today().year} 年特殊日")
         self.stat_changes = StatCard("全年轮换")
         self.stat_today = StatCard("今日安排")
         for card in (self.stat_special, self.stat_changes, self.stat_today):
@@ -3284,7 +3296,7 @@ class SchedulePage(QWidget):
 
     def rebuild(self) -> None:
         self.list.clear()
-        today = date.today()
+        today = app_today()
         year = today.year + (1 if today.month == 12 else 0)
         preset_on = bool(getattr(self.win, "preset_meta", None))
         if preset_on:
@@ -3937,7 +3949,7 @@ class EventManagerDialog(QDialog):
 
         occ = self._next_dates.get(eid)
         if occ is not None:
-            delta = (occ - date.today()).days
+            delta = (occ - app_today()).days
             rel = "今天" if delta == 0 else ("明天" if delta == 1 else f"还有 {delta} 天")
             info = get_lunar_info(occ)
             extra = f" · {info.text}" if ev.get("calendar") == "lunar" else ""
@@ -3994,7 +4006,7 @@ class EventManagerDialog(QDialog):
         QTimer.singleShot(0, self.refresh)
 
     def _add_event(self, kind: str) -> None:
-        d = date.today()
+        d = app_today()
         dlg = EventDialog(self.win, d, None, kind)
         if dlg.exec() == QDialog.Accepted and dlg.result_event is not None:
             saved = dlg.result_event
@@ -4007,12 +4019,12 @@ class EventManagerDialog(QDialog):
         occ = self._next_dates.get(str(ev.get("id")))
         if occ is None:
             if ev.get("calendar") == "lunar":
-                occ = date.today()
+                occ = app_today()
             else:
                 try:
-                    occ = date(date.today().year, int(ev.get("month", 1)), int(ev.get("day", 1)))
+                    occ = date(app_today().year, int(ev.get("month", 1)), int(ev.get("day", 1)))
                 except Exception:
-                    occ = date.today()
+                    occ = app_today()
         dlg = EventDialog(self.win, occ, ev, str(ev.get("kind") or "birthday"))
         if dlg.exec() == QDialog.Accepted and dlg.result_event is not None:
             saved = dlg.result_event
@@ -4153,7 +4165,7 @@ class MonthCard(QWidget):
         body_top = head_y + 18
         body_h = rect.bottom() - 12 - body_top
         row_h = body_h / 6.0
-        today = date.today()
+        today = app_today()
         self._cells = []
         accent = QColor(pal["accent"])
         for d in range(1, days_in_month + 1):
@@ -4219,7 +4231,7 @@ class MonthCard(QWidget):
 
 
 class YearPage(QWidget):
-    YEAR = date.today().year
+    YEAR = app_today().year
 
     def __init__(self, win: "MainWindow"):
         super().__init__()
@@ -5827,6 +5839,136 @@ class UpdateProgress(QWidget):
         p.end()
 
 
+class HolidayEggDialog(QDialog):
+    """新年 / 春节彩蛋弹窗：轻量、克制，不打断日常使用。"""
+
+    def __init__(self, win: "MainWindow", egg: HolidayEgg, d: date):
+        super().__init__(win)
+        self.win = win
+        self.egg = egg
+        self.day = d
+        self.setWindowTitle(egg.title)
+        self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setModal(True)
+        self.setFixedWidth(430)
+        self.setStyleSheet(self._dialog_qss())
+        self._build()
+
+    def _dialog_qss(self) -> str:
+        c = P()
+        border = c["border"]
+        bcss = f"rgba({border.red()}, {border.green()}, {border.blue()}, {border.alpha()})"
+        accent = self.egg.accent
+        accent_dark = QColor(accent).darker(128).name()
+        return app_qss() + f"""
+        QFrame#eggCard {{ background: {c['qss_dialog_bg']}; border: 1px solid {bcss}; border-radius: 24px; }}
+        QLabel#eggKicker {{ color: {c['faint']}; font-size: 10px; font-weight: 700; letter-spacing: 1.4px; }}
+        QLabel#eggTitle {{ color: {c['qss_text']}; font-size: 25px; font-weight: 800; }}
+        QLabel#eggDate {{ color: {c['qss_muted']}; font-size: 11px; font-weight: 600; }}
+        QLabel#eggBadge {{
+            color: #FFFFFF; font-size: 23px; font-weight: 800;
+            background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 {accent}, stop:1 {accent_dark});
+            border: 1px solid rgba(255, 255, 255, 0.30);
+            border-radius: 27px;
+        }}
+        QFrame#eggBodyBox {{ background: {c['btn_bg']}; border: 1px solid {c['btn_border']}; border-radius: 16px; }}
+        QLabel#eggBody {{ color: {c['qss_text']}; font-size: 13.5px; font-weight: 600; }}
+        QLabel#eggSign {{ color: {c['faint']}; font-size: 10.5px; font-weight: 600; }}
+        QPushButton#eggCloseBtn {{ color: {c['qss_muted']}; background: transparent; border: 0; border-radius: 14px; font-size: 17px; font-weight: 700; padding: 0; }}
+        QPushButton#eggCloseBtn:hover {{ color: {c['qss_text']}; background: {c['btn_bg']}; }}
+        """
+
+    def _build(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        self.card = QFrame()
+        self.card.setObjectName("eggCard")
+        outer.addWidget(self.card)
+        lay = QVBoxLayout(self.card)
+        lay.setContentsMargins(24, 20, 24, 20)
+        lay.setSpacing(0)
+
+        head = QHBoxLayout()
+        head.setSpacing(13)
+        self.badge = QLabel(self.egg.badge)
+        self.badge.setObjectName("eggBadge")
+        self.badge.setFixedSize(54, 54)
+        self.badge.setAlignment(Qt.AlignCenter)
+        head.addWidget(self.badge, 0, Qt.AlignVCenter)
+        mid = QVBoxLayout()
+        mid.setSpacing(2)
+        self.kicker_lbl = QLabel(self.egg.kicker)
+        self.kicker_lbl.setObjectName("eggKicker")
+        self.title_lbl = QLabel(self.egg.title)
+        self.title_lbl.setObjectName("eggTitle")
+        lunar = get_lunar_info(self.day).text
+        date_txt = f"{self.day.year} 年 {self.day.month} 月 {self.day.day} 日"
+        if lunar:
+            date_txt += f" · {lunar}"
+        self.date_lbl = QLabel(date_txt)
+        self.date_lbl.setObjectName("eggDate")
+        mid.addWidget(self.kicker_lbl)
+        mid.addWidget(self.title_lbl)
+        mid.addWidget(self.date_lbl)
+        head.addLayout(mid, 1)
+        self.close_btn = QPushButton("×")
+        self.close_btn.setObjectName("eggCloseBtn")
+        self.close_btn.setFixedSize(30, 30)
+        self.close_btn.setCursor(Qt.PointingHandCursor)
+        self.close_btn.clicked.connect(self.accept)
+        head.addWidget(self.close_btn, 0, Qt.AlignTop)
+        lay.addLayout(head)
+        lay.addSpacing(16)
+
+        self.body_box = QFrame()
+        self.body_box.setObjectName("eggBodyBox")
+        bl = QVBoxLayout(self.body_box)
+        bl.setContentsMargins(16, 14, 16, 14)
+        bl.setSpacing(0)
+        self.body_lbl = QLabel(self.egg.message)
+        self.body_lbl.setObjectName("eggBody")
+        self.body_lbl.setWordWrap(True)
+        self.body_lbl.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        bl.addWidget(self.body_lbl)
+        lay.addWidget(self.body_box)
+        lay.addSpacing(15)
+
+        foot = QHBoxLayout()
+        foot.setSpacing(8)
+        self.sign_lbl = QLabel(self.egg.sign)
+        self.sign_lbl.setObjectName("eggSign")
+        foot.addWidget(self.sign_lbl)
+        foot.addStretch(1)
+        self.ok_btn = QPushButton("收下祝福")
+        self.ok_btn.setObjectName("primaryBtn")
+        self.ok_btn.setFixedHeight(34)
+        self.ok_btn.setMinimumWidth(108)
+        self.ok_btn.setCursor(Qt.PointingHandCursor)
+        self.ok_btn.setDefault(True)
+        self.ok_btn.clicked.connect(self.accept)
+        foot.addWidget(self.ok_btn)
+        lay.addLayout(foot)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._center_on_win()
+
+    def _center_on_win(self) -> None:
+        try:
+            self.adjustSize()
+            geo = self.win.frameGeometry()
+            scr = screen_geo_for_rect(self.win.geometry(), self.win)
+            x = geo.center().x() - self.width() // 2
+            y = geo.center().y() - self.height() // 2
+            x = max(scr.left() + 12, min(x, scr.right() - self.width() - 12))
+            y = max(scr.top() + 12, min(y, scr.bottom() - self.height() - 12))
+            self.move(x, y)
+        except Exception:
+            pass
+
+
 class UpdateDialog(QDialog):
     """发现新版本弹窗：展示更新内容、下载进度、校验与一键重启更新。"""
 
@@ -7132,6 +7274,8 @@ class MainWindow(QWidget):
             if cid in VALID_CATS and isinstance(arr, list):
                 self.orders[cid] = [x for x in arr if isinstance(x, str)]
         self.onboarded = bool(saved_state.get("onboarded", False))
+        self._egg_seen_key = str(saved_state.get("egg_seen_key") or "")
+        self._holiday_dialog = None
         self.preset_meta: dict = dict(saved_state.get("preset")) if isinstance(saved_state.get("preset"), dict) else {}
         self._mini_arg = bool(mini_arg)
         self._autostart_arg = bool(autostart_arg)
@@ -7344,6 +7488,8 @@ class MainWindow(QWidget):
         if not mini_arg and not autostart_arg:
             QTimer.singleShot(1400, self._prebuild_pages)
             QTimer.singleShot(2600, self._auto_refresh_winter_online)
+        if not mini_arg and not autostart_arg and not screenshot_arg:
+            QTimer.singleShot(650, self._maybe_show_holiday_egg)
 
         if mini_arg:
             QTimer.singleShot(500, self.shrink_to_mini)
@@ -7476,7 +7622,7 @@ class MainWindow(QWidget):
         self.config.yearly_plan.changes_per_year = 12
         self._year_plans_cache.clear()
         self._plan_match_cache.clear()
-        today = date.today()
+        today = app_today()
         year = today.year + (1 if today.month == 12 else 0)
         count = 0
         prev_sig: tuple | None = None
@@ -7525,7 +7671,7 @@ class MainWindow(QWidget):
 
     def _today_match_card(self) -> CardItem | None:
         try:
-            plan = resolve_day(self.config, self.packs, date.today())
+            plan = resolve_day(self.config, self.packs, app_today())
             return self.pick_wallpaper_for_plan(plan)
         except Exception:
             return None
@@ -7850,7 +7996,7 @@ class MainWindow(QWidget):
         out: dict[str, date] = {}
         if not need:
             return out
-        base = start or date.today()
+        base = start or app_today()
         for offset in range(0, horizon):
             d = date.fromordinal(base.toordinal() + offset)
             info = get_lunar_info(d)
@@ -7910,6 +8056,7 @@ class MainWindow(QWidget):
                 "preset": getattr(self, "preset_meta", {}) or {},
                 "custom_events": getattr(self, "custom_events", []) or [],
                 "events_seeded": True,
+                "egg_seen_key": getattr(self, "_egg_seen_key", ""),
             }
             self.state_path.write_text(
                 json.dumps(data, ensure_ascii=False, indent=2),
@@ -8098,7 +8245,7 @@ class MainWindow(QWidget):
 
     def refresh_today(self) -> None:
         try:
-            today = date.today()
+            today = app_today()
             plan = resolve_day(self.config, self.packs, today)
             self._last_today = plan
             pack = self.packs.get(plan.pack)
@@ -9832,7 +9979,7 @@ class MainWindow(QWidget):
                 self.mini_attached = self._we_window_rect() is not None
                 # 缩小是用户高频操作：今天的安排平时已由启动 / 跨天定时器刷新好，
                 # 这里只在真的跨天或还没算过时重算，避免每次缩小多花 ~25ms 重新匹配壁纸。
-                if self._last_today is None or getattr(self._last_today, "date", None) != date.today():
+                if self._last_today is None or getattr(self._last_today, "date", None) != app_today():
                     self.refresh_today()
                 self._update_we_ui()
                 mini_shot = self._render_mini_shot()
@@ -10508,11 +10655,37 @@ class MainWindow(QWidget):
             return
         self.toast_frame.move(target)
 
+    def _maybe_show_holiday_egg(self, force: bool = False) -> None:
+        """在 1–3 月 / 春节窗口首次打开主界面时弹一次节日彩蛋。"""
+        if os.environ.get("WALLPAPER_CALENDAR_DISABLE_EGG") == "1":
+            return
+        if not force and (self._quitting or not self.isVisible() or self.is_mini):
+            return
+        d = app_today()
+        egg = egg_for_date(d)
+        if egg is None:
+            return
+        seen_key = f"{egg.key}:{d.isoformat()}"
+        if not force and self._egg_seen_key == seen_key:
+            return
+        self._egg_seen_key = seen_key
+        self.save_state()
+        dlg = HolidayEggDialog(self, egg, d)
+        self._holiday_dialog = dlg
+
+        def _clear(_result: int = 0) -> None:
+            self._holiday_dialog = None
+
+        dlg.finished.connect(_clear)
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
     def _tick_clock(self) -> None:
         if self.is_mini:
             self.mini.refresh_clock()
         now = datetime.now()
-        if self._last_today is None or getattr(self._last_today, "date", None) != now.date():
+        if self._last_today is None or getattr(self._last_today, "date", None) != app_today():
             self.refresh_today()
 
     def _grab_to(self, path: str) -> None:

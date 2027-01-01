@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date
 
-from lunar_python import Solar
+from lunar_python import Lunar, Solar
 
 
 @dataclass(frozen=True)
@@ -48,3 +48,15 @@ def get_lunar_info(d: date) -> LunarInfo:
         solar_festivals=solar_festivals,
         text=f"农历{month_cn}月{day_cn}",
     )
+
+
+def spring_festival_offset(d: date, info: LunarInfo | None = None) -> int:
+    """返回 d 距当年（或即将到来的）农历正月初一的天数。
+
+    除夕为 -1，正月初一为 0，正月初二为 1；跨农历年时也能算对。
+    """
+    info = info or get_lunar_info(d)
+    lunar_year = info.lunar_year + (1 if info.month == 12 else 0)
+    solar = Lunar.fromYmd(lunar_year, 1, 1).getSolar()
+    cny = date(solar.getYear(), solar.getMonth(), solar.getDay())
+    return (d - cny).days
