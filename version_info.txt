@@ -1,8 +1,8 @@
 # UTF-8
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(0, 4, 0, 0),
-    prodvers=(0, 4, 0, 0),
+    filevers=(0, 10, 0, 0),
+    prodvers=(0, 10, 0, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -16,14 +16,14 @@ VSVersionInfo(
         StringTable(
           '080404b0',
           [
-            StringStruct('CompanyName', 'GEEK-YI'),
+            StringStruct('CompanyName', 'LIYI（李意）'),
             StringStruct('FileDescription', '壁纸日历 · Wallpaper Calendar'),
-            StringStruct('FileVersion', '0.4.0.0'),
+            StringStruct('FileVersion', '0.10.0.0'),
             StringStruct('InternalName', 'WallpaperCalendar'),
-            StringStruct('LegalCopyright', 'Copyright (C) 2026 Wallpaper Calendar Contributors'),
+            StringStruct('LegalCopyright', 'Copyright (C) 2026 李意 (LIYI)'),
             StringStruct('OriginalFilename', 'WallpaperCalendar.exe'),
             StringStruct('ProductName', 'Wallpaper Calendar'),
-            StringStruct('ProductVersion', 'v0.04')
+            StringStruct('ProductVersion', 'v0.10.0')
           ]
         )
       ]

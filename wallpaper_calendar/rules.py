@@ -34,6 +34,8 @@ class Rule:
     priority: int = 0
     enabled: bool = True
     order: int = 0
+    rotate: bool = False            # 区间内逐日轮换包内壁纸（节日多日窗口用）
+    custom: bool = False            # 用户在年度日历里右键添加的生日 / 纪念日
 
 
 @dataclass
@@ -128,6 +130,7 @@ def parse_rule(raw: dict[str, Any], order: int) -> Rule:
         priority=priority,
         enabled=bool(raw.get("enabled", True)),
         order=order,
+        rotate=bool(raw.get("rotate", False)),
     )
 
 
@@ -339,6 +342,7 @@ def _make_plan(
     explicit: str | None = None,
     slot: int | None = None,
     message_template: str | None = None,
+    rotate_index: int | None = None,
 ) -> DayPlan:
     pack = packs.get(pack_id)
     if pack is None:
@@ -359,7 +363,11 @@ def _make_plan(
             wallpaper_name = candidate.name
 
     if wallpaper_path is None and pack is not None and pack.wallpapers:
-        chosen = pick_wallpaper(pack, seed)
+        if rotate_index is not None:
+            # 节日多日窗口：按区间内第几天顺序轮换，保证相邻两天不撞图
+            chosen = pack.wallpapers[rotate_index % len(pack.wallpapers)]
+        else:
+            chosen = pick_wallpaper(pack, seed)
         wallpaper_path = chosen
         wallpaper_name = chosen.name
 
@@ -413,6 +421,24 @@ def resolve_day(config: Config, packs: dict[str, Pack], d: date) -> DayPlan:
         )
 
     ambient_today = _best_ambient(config, d)
+
+    # 节日多日窗口（圣诞 4 天 / 元旦 2 天 / 国庆 7 天）：每天轮换一张，
+    # 不参与年度 24 槽位切分，否则整段窗口可能被年度计划吞成同一张。
+    if ambient_today is not None and ambient_today[0].rotate:
+        rule, start = ambient_today
+        return _make_plan(
+            config, packs, d, info,
+            pack_id=rule.pack or config.fallback_pack,
+            seed=f"rotate:{rule.name}:{d.isoformat()}",
+            trigger="ambient",
+            is_special=True,
+            ctx=base_ctx,
+            rule_name=rule.name,
+            label=rule.name,
+            message_template=rule.message,
+            rotate_index=max(0, (d - start).days),
+        )
+
     yp = config.yearly_plan
 
     # 2) 未启用年度计划：按区间规则选包，每天确定性选图

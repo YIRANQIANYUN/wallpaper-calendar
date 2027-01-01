@@ -46,6 +46,39 @@ class WeProject:
     preview: Path | None = None
     source: str = "workshop"        # workshop | local
     tags: tuple[str, ...] = ()
+    adult: bool = False             # 成人 / 限制级内容（contentrating、ratingsex 或关键词命中）
+
+
+# 成人 / 限制级关键词：只匹配标题与标签（描述里的占位符 / 链接容易误伤），统一小写
+_ADULT_KEYWORDS = (
+    "r18", "r-18", "18+", "18禁", "nsfw", "hentai", "adult", "explicit",
+    "nude", "naked", "porn", "ecchi", "eroge",
+    "成人", "里番", "工口", "本子", "裸体", "色情", "福利姬", "黄油",
+)
+
+
+def is_adult_content(data: dict) -> bool:
+    """判断 project.json / 工坊详情是否为成人（18+）内容。
+
+    依据 Wallpaper Engine 官方分级字段：
+    - contentrating: Everyone / Questionable / Mature（后两者默认过滤）
+    - ratingsex: none / mild / full（mild 及以上默认过滤）
+    再辅以标题 / 标签里的常见成人关键词兜底（不扫描述，避免命名示例等误伤）。
+    """
+    rating = str(data.get("contentrating") or "").strip().lower()
+    if rating in ("mature", "questionable"):
+        return True
+    sex = str(data.get("ratingsex") or "").strip().lower()
+    if sex in ("mild", "full"):
+        return True
+    parts = [str(data.get("title") or "")]
+    tags = data.get("tags")
+    if isinstance(tags, (list, tuple)):
+        parts.extend(str(t.get("tag") if isinstance(t, dict) else t) for t in tags)
+    elif isinstance(tags, str):
+        parts.append(tags)
+    text = " ".join(parts).lower()
+    return any(k in text for k in _ADULT_KEYWORDS)
 
 
 @dataclass
@@ -234,6 +267,7 @@ def scan_projects(directories: Iterable[Path | str], source: str = "workshop") -
                 preview=preview,
                 source=source,
                 tags=tags,
+                adult=is_adult_content(data),
             ))
     return projects
 
